@@ -1,0 +1,284 @@
+//! Plain domain types shared by every layer.
+//!
+//! This module has no knowledge of HTTP, SQLite or any UI toolkit. `src/api`
+//! parses ChEMBL responses into these types; `src/ui` renders them.
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+/// A compound (ChEMBL calls it a molecule).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Compound {
+    pub chembl_id: String,
+    pub pref_name: Option<String>,
+    pub molecule_type: Option<String>,
+    /// ChEMBL `max_phase`. Reported as a string such as `"4.0"` by the API.
+    pub max_phase: Option<f64>,
+    /// Parent of a salt/mixture, when ChEMBL records a hierarchy.
+    pub parent_chembl_id: Option<String>,
+    pub properties: CompoundProperties,
+}
+
+impl Compound {
+    /// Name to show a human, falling back to the ChEMBL ID.
+    pub fn display_name(&self) -> &str {
+        match self.pref_name.as_deref() {
+            Some(name) if !name.is_empty() => name,
+            _ => &self.chembl_id,
+        }
+    }
+
+    /// The ID whose activities should be queried: the parent, when the
+    /// requested compound is a salt of something else.
+    pub fn activity_source_id(&self) -> &str {
+        match self.parent_chembl_id.as_deref() {
+            Some(parent) if parent != self.chembl_id => parent,
+            _ => &self.chembl_id,
+        }
+    }
+}
+
+/// Calculated physicochemical properties. Every field is optional because
+/// ChEMBL leaves them out for biotherapeutics and sparsely curated entries.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CompoundProperties {
+    pub full_molformula: Option<String>,
+    pub full_mwt: Option<f64>,
+    pub alogp: Option<f64>,
+    pub psa: Option<f64>,
+    pub hba: Option<i64>,
+    pub hbd: Option<i64>,
+    pub aromatic_rings: Option<i64>,
+    pub num_ro5_violations: Option<i64>,
+}
+
+impl CompoundProperties {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// The target of an assay: a protein, a cell line, an organism, and so on.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct TargetRef {
+    pub chembl_id: String,
+    pub pref_name: Option<String>,
+    /// `None` means ChEMBL records no organism for this target, which is
+    /// reported as unknown and never guessed.
+    pub organism: Option<String>,
+}
+
+impl TargetRef {
+    pub fn display_name(&self) -> &str {
+        match self.pref_name.as_deref() {
+            Some(name) if !name.is_empty() => name,
+            _ => &self.chembl_id,
+        }
+    }
+
+    pub fn organism_label(&self) -> &str {
+        self.organism.as_deref().unwrap_or("unknown")
+    }
+}
+
+/// ChEMBL assay type. Measurements from different assay types are never
+/// pooled, so this is part of every grouping key.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssayType {
+    Binding,
+    Functional,
+    Admet,
+    Toxicity,
+    Physicochemical,
+    Unassigned,
+    /// A code ChEMBL introduced after this program was written.
+    Other(String),
+}
+
+impl AssayType {
+    /// Parse a ChEMBL single-letter assay type code.
+    pub fn from_code(code: &str) -> Self {
+        match code.trim().to_ascii_uppercase().as_str() {
+            "B" => Self::Binding,
+            "F" => Self::Functional,
+            "A" => Self::Admet,
+            "T" => Self::Toxicity,
+            "P" => Self::Physicochemical,
+            "U" => Self::Unassigned,
+            other => Self::Other(other.to_string()),
+        }
+    }
+
+    pub fn code(&self) -> &str {
+        match self {
+            Self::Binding => "B",
+            Self::Functional => "F",
+            Self::Admet => "A",
+            Self::Toxicity => "T",
+            Self::Physicochemical => "P",
+            Self::Unassigned => "U",
+            Self::Other(code) => code,
+        }
+    }
+
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Binding => "binding",
+            Self::Functional => "functional",
+            Self::Admet => "ADMET",
+            Self::Toxicity => "toxicity",
+            Self::Physicochemical => "physicochemical",
+            Self::Unassigned => "unassigned",
+            Self::Other(code) => code,
+        }
+    }
+}
+
+impl fmt::Display for AssayType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} ({})", self.code(), self.label())
+    }
+}
+
+/// The relation between the reported value and the true one.
+///
+/// Censored records (`>`, `>=`, `<`, `<=`) are never treated as exact numbers:
+/// they are counted and flagged, or dropped, but never summarised.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Relation {
+    Exact,
+    Greater,
+    GreaterOrEqual,
+    Less,
+    LessOrEqual,
+    Approximate,
+    /// ChEMBL records no relation for this activity.
+    Unknown,
+    Other(String),
+}
+
+impl Relation {
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            None | Some("") => Self::Unknown,
+            Some("=") => Self::Exact,
+            Some(">") => Self::Greater,
+            Some(">=") => Self::GreaterOrEqual,
+            Some("<") => Self::Less,
+            Some("<=") => Self::LessOrEqual,
+            Some("~") => Self::Approximate,
+            Some(other) => Self::Other(other.to_string()),
+        }
+    }
+
+    pub fn symbol(&self) -> &str {
+        match self {
+            Self::Exact => "=",
+            Self::Greater => ">",
+            Self::GreaterOrEqual => ">=",
+            Self::Less => "<",
+            Self::LessOrEqual => "<=",
+            Self::Approximate => "~",
+            Self::Unknown => "?",
+            Self::Other(raw) => raw,
+        }
+    }
+
+    /// Only `=` values may enter a summary statistic.
+    pub fn is_exact(&self) -> bool {
+        matches!(self, Self::Exact)
+    }
+
+    /// A bound rather than a measurement.
+    pub fn is_censored(&self) -> bool {
+        matches!(
+            self,
+            Self::Greater | Self::GreaterOrEqual | Self::Less | Self::LessOrEqual
+        )
+    }
+}
+
+impl fmt::Display for Relation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.symbol())
+    }
+}
+
+/// One curated activity measurement: one compound, one target, one assay.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActivityRecord {
+    pub activity_id: i64,
+    pub molecule_chembl_id: String,
+    pub parent_molecule_chembl_id: Option<String>,
+    pub assay_chembl_id: Option<String>,
+    pub assay_type: AssayType,
+    /// Mutant form used in the assay, e.g. `T315I`.
+    pub assay_variant_mutation: Option<String>,
+    pub target: TargetRef,
+    /// `Ki`, `Kd`, `IC50`, `EC50`, ... never merged with one another.
+    pub standard_type: String,
+    pub relation: Relation,
+    /// `None` when ChEMBL reports no numeric value (often a text result such
+    /// as "Not active"). Never interpolated.
+    pub value: Option<f64>,
+    pub units: Option<String>,
+    pub upper_value: Option<f64>,
+    pub text_value: Option<String>,
+    pub pchembl_value: Option<f64>,
+    /// ChEMBL's own curation warning, e.g. "Outside typical range".
+    pub data_validity_comment: Option<String>,
+    pub potential_duplicate: bool,
+    pub activity_comment: Option<String>,
+    pub document_chembl_id: Option<String>,
+    pub document_year: Option<i64>,
+}
+
+impl ActivityRecord {
+    /// True when this record carries a number that may be summarised.
+    pub fn has_exact_value(&self) -> bool {
+        self.relation.is_exact() && self.value.is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relation_parsing_keeps_missing_and_censored_apart() {
+        assert_eq!(Relation::parse(Some("=")), Relation::Exact);
+        assert_eq!(Relation::parse(None), Relation::Unknown);
+        assert!(Relation::parse(Some(">")).is_censored());
+        assert!(Relation::parse(Some("<=")).is_censored());
+        assert!(!Relation::parse(None).is_censored());
+        assert!(!Relation::parse(None).is_exact());
+        assert_eq!(
+            Relation::parse(Some("<<")),
+            Relation::Other("<<".to_string())
+        );
+    }
+
+    #[test]
+    fn assay_type_round_trips_known_codes() {
+        for code in ["B", "F", "A", "T", "P", "U"] {
+            assert_eq!(AssayType::from_code(code).code(), code);
+        }
+        assert_eq!(AssayType::from_code("z").code(), "Z");
+    }
+
+    #[test]
+    fn salt_activities_are_read_from_the_parent() {
+        let compound = Compound {
+            chembl_id: "CHEMBL1642".to_string(),
+            pref_name: Some("IMATINIB MESYLATE".to_string()),
+            molecule_type: None,
+            max_phase: None,
+            parent_chembl_id: Some("CHEMBL941".to_string()),
+            properties: CompoundProperties::default(),
+        };
+        assert_eq!(compound.activity_source_id(), "CHEMBL941");
+    }
+}

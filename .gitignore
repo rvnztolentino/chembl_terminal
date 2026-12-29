@@ -1,0 +1,16 @@
+# Rust build output
+/target/
+**/*.rs.bk
+
+# Local cache databases, if one is ever written inside the repo
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+
+# macOS
+.DS_Store
+
+# Editors
+/.idea/
+/.vscode/
+*.swp

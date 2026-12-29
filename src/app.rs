@@ -1,0 +1,711 @@
+//! Orchestration: resolve a compound, get its activities from the cache or
+//! the network, and hand a plain report to the UI layer.
+
+use std::time::Duration;
+
+use serde::Serialize;
+use thiserror::Error;
+
+use crate::analysis::{Analysis, Filters, analyse};
+use crate::api::{
+    ActivityFetch, ActivityQuery, ApiError, ChemblClient, SkipReason, looks_like_chembl_id,
+    normalise_chembl_id,
+};
+use crate::cache::{Cache, CacheError, FetchStamp};
+use crate::domain::Compound;
+use crate::util::now_unix;
+
+#[derive(Debug, Error)]
+pub enum AppError {
+    #[error(transparent)]
+    Api(#[from] ApiError),
+
+    #[error(transparent)]
+    Cache(#[from] CacheError),
+
+    #[error("no compound in ChEMBL matches `{0}` (try a ChEMBL ID such as CHEMBL941)")]
+    CompoundNotFound(String),
+
+    #[error("`{query}` is not in the cache, and --offline forbids a network request")]
+    OfflineMiss { query: String },
+
+    #[error(
+        "offline: the compound {chembl_id} is cached but its activities are not; run once online first"
+    )]
+    OfflineNoActivities { chembl_id: String },
+
+    #[error("could not write JSON output: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+/// Where the numbers in a report came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DataSource {
+    /// Fetched from the ChEMBL web services during this run.
+    Network,
+    /// Read from the local cache, which was fresh enough.
+    Cache,
+    /// Read from the cache because the network request failed.
+    CacheAfterNetworkFailure,
+}
+
+impl DataSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Network => "ChEMBL web services (live)",
+            Self::Cache => "local cache",
+            Self::CacheAfterNetworkFailure => "local cache (network request failed)",
+        }
+    }
+}
+
+/// Everything needed to say where a number came from.
+#[derive(Debug, Clone, Serialize)]
+pub struct Provenance {
+    pub source: DataSource,
+    pub api_base: String,
+    /// ChEMBL release the activity rows came from, when known.
+    pub chembl_release: Option<String>,
+    /// When the activity rows were fetched from ChEMBL (Unix seconds).
+    pub fetched_at: i64,
+    pub cache_path: Option<String>,
+}
+
+/// What the fetch itself produced, before any filtering.
+#[derive(Debug, Clone, Serialize)]
+pub struct FetchInfo {
+    /// `total_count` ChEMBL reported for the query.
+    pub total_count: Option<i64>,
+    pub retrieved: usize,
+    /// True when `--max-records` stopped the walk early: summaries below are
+    /// then computed from part of the data only.
+    pub truncated: bool,
+    /// Rows ChEMBL sent that could not be used, by reason.
+    pub skipped: Vec<SkippedRows>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SkippedRows {
+    pub reason: String,
+    pub count: usize,
+}
+
+/// A finished, UI-agnostic answer to one compound query.
+#[derive(Debug, Clone, Serialize)]
+pub struct Report {
+    pub query: String,
+    pub compound: Compound,
+    /// Other compounds that matched the same search term.
+    pub other_matches: Vec<Compound>,
+    /// The molecule whose activities were read (a salt's parent, if any).
+    pub activity_molecule_chembl_id: String,
+    pub analysis: Analysis,
+    pub fetch: FetchInfo,
+    pub provenance: Provenance,
+    /// Things the user must know about these numbers.
+    pub warnings: Vec<String>,
+}
+
+/// How the run should treat the cache and the network.
+#[derive(Debug, Clone)]
+pub struct RunOptions {
+    pub filters: Filters,
+    pub max_records: usize,
+    /// Cached data older than this triggers a refetch.
+    pub max_age: Duration,
+    /// Never touch the network.
+    pub offline: bool,
+    /// Ignore cached data and refetch.
+    pub refresh: bool,
+    /// Do not read from or write to the cache at all.
+    pub no_cache: bool,
+}
+
+impl Default for RunOptions {
+    fn default() -> Self {
+        Self {
+            filters: Filters::default(),
+            max_records: 5_000,
+            max_age: Duration::from_secs(7 * 86_400),
+            offline: false,
+            refresh: false,
+            no_cache: false,
+        }
+    }
+}
+
+/// Resolve `query` and build a report, using cache and network per `options`.
+pub fn run_compound(
+    query: &str,
+    options: &RunOptions,
+    client: Option<&mut ChemblClient>,
+    cache: Option<&mut Cache>,
+    mut progress: impl FnMut(&str),
+) -> Result<Report, AppError> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Err(AppError::CompoundNotFound(String::new()));
+    }
+
+    let activity_query = ActivityQuery {
+        standard_types: options.filters.activity_types.clone(),
+        max_records: options.max_records,
+    };
+
+    let mut warnings: Vec<String> = Vec::new();
+    let mut client = client;
+    let mut cache = cache;
+
+    // ------------------------------------------------------------- resolution
+    let resolved = resolve_compound(
+        query,
+        options,
+        client.as_deref_mut(),
+        cache.as_deref_mut(),
+        &mut warnings,
+        &mut progress,
+    )?;
+    let compound = resolved.compound;
+    let other_matches = resolved.other_matches;
+    let activity_molecule_id = compound.activity_source_id().to_string();
+
+    if activity_molecule_id != compound.chembl_id {
+        warnings.push(format!(
+            "{} is a salt or mixture; its activities are recorded against the parent {}.",
+            compound.chembl_id, activity_molecule_id
+        ));
+    }
+
+    // ------------------------------------------------------------- activities
+    let covering = match cache.as_deref() {
+        Some(cache) => cache.covering_stamp(&activity_molecule_id, &activity_query)?,
+        None => None,
+    };
+    if let Some((type_set, _)) = &covering
+        && *type_set != activity_query.type_set_key()
+    {
+        warnings.push(format!(
+            "Cached records come from a wider fetch ({type_set}); the measurement types not asked for are filtered out below and counted."
+        ));
+    }
+    let stamp = covering.map(|(_, stamp)| stamp);
+
+    let use_cache = !options.refresh
+        && stamp
+            .as_ref()
+            .is_some_and(|s| options.offline || s.is_fresh(options.max_age));
+
+    let (records, fetch, provenance_source, fetched_at, release) = if use_cache {
+        let stamp = stamp.clone().unwrap_or_else(|| FetchStamp {
+            fetched_at: now_unix(),
+            chembl_release: None,
+            total_count: None,
+            stored_records: 0,
+            complete: true,
+        });
+        let cache_ref = cache.as_deref().ok_or(AppError::OfflineNoActivities {
+            chembl_id: activity_molecule_id.clone(),
+        })?;
+        let records = cache_ref.get_activities(&activity_molecule_id)?;
+        progress(&format!("{} record(s) from cache", records.len()));
+        let fetch = FetchInfo {
+            total_count: stamp.total_count,
+            retrieved: records.len(),
+            truncated: !stamp.complete,
+            skipped: Vec::new(),
+        };
+        (
+            records,
+            fetch,
+            DataSource::Cache,
+            stamp.fetched_at,
+            stamp.chembl_release.clone(),
+        )
+    } else if options.offline {
+        return Err(AppError::OfflineNoActivities {
+            chembl_id: activity_molecule_id,
+        });
+    } else {
+        let client_ref = client.as_deref_mut().ok_or(AppError::OfflineNoActivities {
+            chembl_id: activity_molecule_id.clone(),
+        })?;
+        let release = client_ref.status().ok().and_then(|s| s.db_version);
+
+        progress("fetching activities from ChEMBL…");
+        let outcome =
+            client_ref.activities(&activity_molecule_id, &activity_query, |so_far, total| {
+                match total {
+                    Some(total) => progress(&format!("  {so_far} / {total} records")),
+                    None => progress(&format!("  {so_far} records")),
+                }
+            });
+
+        match outcome {
+            Ok(fetched) => {
+                let ActivityFetch {
+                    records,
+                    total_count,
+                    truncated,
+                    skipped,
+                } = fetched;
+                if let Some(cache) = cache.as_deref_mut() {
+                    cache.put_activities(
+                        &activity_molecule_id,
+                        &activity_query,
+                        &records,
+                        total_count,
+                        !truncated,
+                        release.as_deref(),
+                    )?;
+                }
+                let fetch = FetchInfo {
+                    total_count,
+                    retrieved: records.len(),
+                    truncated,
+                    skipped: skipped
+                        .iter()
+                        .map(|(reason, count)| SkippedRows {
+                            reason: reason.as_str().to_string(),
+                            count: *count,
+                        })
+                        .collect(),
+                };
+                (records, fetch, DataSource::Network, now_unix(), release)
+            }
+            Err(err) if err.is_retryable() && stamp.is_some() => {
+                // The network is unavailable but the cache has an older copy:
+                // use it, and say so rather than pretending it is current.
+                let stamp = stamp.clone().unwrap_or_else(|| FetchStamp {
+                    fetched_at: now_unix(),
+                    chembl_release: None,
+                    total_count: None,
+                    stored_records: 0,
+                    complete: true,
+                });
+                warnings.push(format!(
+                    "ChEMBL could not be reached ({err}); the numbers below are the cached copy."
+                ));
+                let cache_ref = cache.as_deref().ok_or(AppError::OfflineNoActivities {
+                    chembl_id: activity_molecule_id.clone(),
+                })?;
+                let records = cache_ref.get_activities(&activity_molecule_id)?;
+                let fetch = FetchInfo {
+                    total_count: stamp.total_count,
+                    retrieved: records.len(),
+                    truncated: !stamp.complete,
+                    skipped: Vec::new(),
+                };
+                (
+                    records,
+                    fetch,
+                    DataSource::CacheAfterNetworkFailure,
+                    stamp.fetched_at,
+                    stamp.chembl_release.clone(),
+                )
+            }
+            Err(err) => return Err(AppError::Api(err)),
+        }
+    };
+
+    if fetch.truncated {
+        warnings.push(format!(
+            "Only the first {} of {} record(s) were read (--max-records); every summary below is computed from part of the data.",
+            fetch.retrieved,
+            fetch
+                .total_count
+                .map(|t| t.to_string())
+                .unwrap_or_else(|| "an unknown number".to_string())
+        ));
+    }
+    for skipped in &fetch.skipped {
+        warnings.push(format!(
+            "{} record(s) returned by ChEMBL were unusable ({}) and are not counted below.",
+            skipped.count, skipped.reason
+        ));
+    }
+
+    let analysis = analyse(&records, &options.filters);
+
+    Ok(Report {
+        query: query.to_string(),
+        compound,
+        other_matches,
+        activity_molecule_chembl_id: activity_molecule_id,
+        analysis,
+        fetch,
+        provenance: Provenance {
+            source: provenance_source,
+            api_base: client
+                .as_deref()
+                .map(|c| c.base_url().to_string())
+                .unwrap_or_else(|| "offline".to_string()),
+            chembl_release: release,
+            fetched_at,
+            cache_path: cache.as_deref().map(|c| c.path().display().to_string()),
+        },
+        warnings,
+    })
+}
+
+struct Resolved {
+    compound: Compound,
+    other_matches: Vec<Compound>,
+}
+
+fn resolve_compound(
+    query: &str,
+    options: &RunOptions,
+    client: Option<&mut ChemblClient>,
+    cache: Option<&mut Cache>,
+    warnings: &mut Vec<String>,
+    progress: &mut impl FnMut(&str),
+) -> Result<Resolved, AppError> {
+    let mut client = client;
+
+    // A ChEMBL ID needs no search.
+    if looks_like_chembl_id(query) {
+        let id = normalise_chembl_id(query)?;
+        if let Some(cached) = cache
+            .as_deref()
+            .map(|c| c.get_compound(&id))
+            .transpose()?
+            .flatten()
+            && (options.offline || !options.refresh)
+        {
+            return Ok(Resolved {
+                compound: cached.compound,
+                other_matches: Vec::new(),
+            });
+        }
+        if options.offline {
+            return Err(AppError::OfflineMiss {
+                query: query.to_string(),
+            });
+        }
+        let client_ref = client.as_deref_mut().ok_or(AppError::OfflineMiss {
+            query: query.to_string(),
+        })?;
+        progress(&format!("looking up {id}…"));
+        let compound = match client_ref.molecule_by_id(&id) {
+            Ok(Some(compound)) => compound,
+            Ok(None) => return Err(AppError::CompoundNotFound(query.to_string())),
+            Err(err) => {
+                // The network is down: a cached copy of this compound is
+                // better than no answer, as long as the user is told.
+                let cached = cache
+                    .as_deref()
+                    .map(|c| c.get_compound(&id))
+                    .transpose()?
+                    .flatten();
+                match (cached, err.is_retryable()) {
+                    (Some(cached), true) => {
+                        warnings.push(format!(
+                            "ChEMBL could not be reached ({err}); {id} was read from the cache."
+                        ));
+                        return Ok(Resolved {
+                            compound: cached.compound,
+                            other_matches: Vec::new(),
+                        });
+                    }
+                    _ => return Err(AppError::Api(err)),
+                }
+            }
+        };
+        if let Some(cache) = cache {
+            cache.put_compound(&compound, None)?;
+            cache.put_alias(query, &compound.chembl_id)?;
+        }
+        return Ok(Resolved {
+            compound,
+            other_matches: Vec::new(),
+        });
+    }
+
+    // A name: the cache may already know what it resolved to, either because
+    // this term was searched before or because ChEMBL's own preferred name for
+    // a cached compound matches it.
+    if !options.refresh
+        && let Some(cache) = cache.as_deref()
+    {
+        let cached = match cache.resolve_alias(query)? {
+            Some(id) => cache.get_compound(&id)?,
+            None => None,
+        };
+        let cached = match cached {
+            Some(cached) => Some(cached),
+            None => cache.find_by_pref_name(query)?,
+        };
+        if let Some(cached) = cached {
+            return Ok(Resolved {
+                compound: cached.compound,
+                other_matches: Vec::new(),
+            });
+        }
+    }
+
+    if options.offline {
+        return Err(AppError::OfflineMiss {
+            query: query.to_string(),
+        });
+    }
+
+    let client_ref = client.ok_or(AppError::OfflineMiss {
+        query: query.to_string(),
+    })?;
+    progress(&format!("searching ChEMBL for `{query}`…"));
+    let mut matches = match client_ref.molecules_by_name(query, 25) {
+        Ok(matches) => matches,
+        Err(err) => {
+            let cached = match cache.as_deref() {
+                Some(cache) => match cache.resolve_alias(query)? {
+                    Some(id) => cache.get_compound(&id)?,
+                    None => None,
+                },
+                None => None,
+            };
+            match (cached, err.is_retryable()) {
+                (Some(cached), true) => {
+                    warnings.push(format!(
+                        "ChEMBL could not be reached ({err}); `{query}` was resolved from the cache."
+                    ));
+                    return Ok(Resolved {
+                        compound: cached.compound,
+                        other_matches: Vec::new(),
+                    });
+                }
+                _ => return Err(AppError::Api(err)),
+            }
+        }
+    };
+    if matches.is_empty() {
+        return Err(AppError::CompoundNotFound(query.to_string()));
+    }
+
+    // Prefer a parent compound over its salts, then the lowest ChEMBL ID, so
+    // the choice is deterministic rather than whatever order ChEMBL used.
+    matches.sort_by(|a, b| {
+        let a_is_parent = a
+            .parent_chembl_id
+            .as_deref()
+            .is_none_or(|p| p == a.chembl_id);
+        let b_is_parent = b
+            .parent_chembl_id
+            .as_deref()
+            .is_none_or(|p| p == b.chembl_id);
+        b_is_parent
+            .cmp(&a_is_parent)
+            .then_with(|| numeric_id(&a.chembl_id).cmp(&numeric_id(&b.chembl_id)))
+    });
+
+    let compound = matches.remove(0);
+    if !matches.is_empty() {
+        warnings.push(format!(
+            "`{}` matched {} compounds in ChEMBL; showing {}. Pass a ChEMBL ID to choose another.",
+            query,
+            matches.len() + 1,
+            compound.chembl_id
+        ));
+    }
+
+    if let Some(cache) = cache {
+        cache.put_compound(&compound, None)?;
+        cache.put_alias(query, &compound.chembl_id)?;
+        for other in &matches {
+            cache.put_compound(other, None)?;
+        }
+    }
+
+    Ok(Resolved {
+        compound,
+        other_matches: matches,
+    })
+}
+
+fn numeric_id(chembl_id: &str) -> u64 {
+    chembl_id
+        .trim_start_matches(|c: char| !c.is_ascii_digit())
+        .parse()
+        .unwrap_or(u64::MAX)
+}
+
+/// Reason codes for skipped rows, re-exported for the UI layer.
+pub fn skip_reason_label(reason: SkipReason) -> &'static str {
+    reason.as_str()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::ActivityRecord;
+    use crate::domain::{AssayType, CompoundProperties, Relation, TargetRef};
+
+    fn compound() -> Compound {
+        Compound {
+            chembl_id: "CHEMBL941".to_string(),
+            pref_name: Some("IMATINIB".to_string()),
+            molecule_type: Some("Small molecule".to_string()),
+            max_phase: Some(4.0),
+            parent_chembl_id: Some("CHEMBL941".to_string()),
+            properties: CompoundProperties::default(),
+        }
+    }
+
+    fn record(id: i64) -> ActivityRecord {
+        ActivityRecord {
+            activity_id: id,
+            molecule_chembl_id: "CHEMBL941".to_string(),
+            parent_molecule_chembl_id: None,
+            assay_chembl_id: None,
+            assay_type: AssayType::Binding,
+            assay_variant_mutation: None,
+            target: TargetRef {
+                chembl_id: "CHEMBL1862".to_string(),
+                pref_name: Some("ABL1".to_string()),
+                organism: Some("Homo sapiens".to_string()),
+            },
+            standard_type: "IC50".to_string(),
+            relation: Relation::Exact,
+            value: Some(40.0 + id as f64),
+            units: Some("nM".to_string()),
+            upper_value: None,
+            text_value: None,
+            pchembl_value: None,
+            data_validity_comment: None,
+            potential_duplicate: false,
+            activity_comment: None,
+            document_chembl_id: None,
+            document_year: None,
+        }
+    }
+
+    /// Fill a cache as a successful online run would, then read it offline.
+    #[test]
+    fn offline_run_is_served_entirely_from_cache() {
+        let mut cache = Cache::open_in_memory().expect("cache");
+        let options = RunOptions {
+            offline: true,
+            ..RunOptions::default()
+        };
+        let query = ActivityQuery {
+            standard_types: options.filters.activity_types.clone(),
+            max_records: options.max_records,
+        };
+
+        cache
+            .put_compound(&compound(), Some("ChEMBL_37"))
+            .expect("compound");
+        cache.put_alias("imatinib", "CHEMBL941").expect("alias");
+        cache
+            .put_activities(
+                "CHEMBL941",
+                &query,
+                &[record(1), record(2), record(3)],
+                Some(3),
+                true,
+                Some("ChEMBL_37"),
+            )
+            .expect("activities");
+
+        let report = run_compound("imatinib", &options, None, Some(&mut cache), |_| {})
+            .expect("offline report");
+
+        assert_eq!(report.compound.chembl_id, "CHEMBL941");
+        assert_eq!(report.provenance.source, DataSource::Cache);
+        assert_eq!(
+            report.provenance.chembl_release.as_deref(),
+            Some("ChEMBL_37")
+        );
+        assert_eq!(report.fetch.retrieved, 3);
+        assert_eq!(report.analysis.counts.kept, 3);
+        assert_eq!(report.analysis.groups.len(), 1);
+        assert_eq!(
+            report.analysis.groups[0].summary.as_ref().map(|s| s.n),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn an_offline_name_lookup_finds_a_compound_cached_by_id() {
+        // An online run for CHEMBL941 must make `chembl imatinib --offline`
+        // work: the name is ChEMBL's own pref_name, not a guess.
+        let mut cache = Cache::open_in_memory().expect("cache");
+        let options = RunOptions {
+            offline: true,
+            ..RunOptions::default()
+        };
+        let query = ActivityQuery {
+            standard_types: options.filters.activity_types.clone(),
+            max_records: options.max_records,
+        };
+        cache.put_compound(&compound(), None).expect("compound");
+        cache
+            .put_activities("CHEMBL941", &query, &[record(1)], Some(1), true, None)
+            .expect("activities");
+
+        let report = run_compound("Imatinib", &options, None, Some(&mut cache), |_| {})
+            .expect("offline report");
+        assert_eq!(report.compound.chembl_id, "CHEMBL941");
+    }
+
+    #[test]
+    fn offline_without_a_cached_compound_is_an_error_not_an_empty_answer() {
+        let mut cache = Cache::open_in_memory().expect("cache");
+        let options = RunOptions {
+            offline: true,
+            ..RunOptions::default()
+        };
+        let err = run_compound("imatinib", &options, None, Some(&mut cache), |_| {})
+            .expect_err("must not invent an answer");
+        assert!(matches!(err, AppError::OfflineMiss { .. }), "got {err:?}");
+    }
+
+    #[test]
+    fn offline_with_a_compound_but_no_activities_says_so() {
+        let mut cache = Cache::open_in_memory().expect("cache");
+        cache.put_compound(&compound(), None).expect("compound");
+        cache.put_alias("imatinib", "CHEMBL941").expect("alias");
+        let options = RunOptions {
+            offline: true,
+            ..RunOptions::default()
+        };
+        let err = run_compound("imatinib", &options, None, Some(&mut cache), |_| {})
+            .expect_err("no activities cached");
+        assert!(
+            matches!(err, AppError::OfflineNoActivities { .. }),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn a_cached_fetch_for_other_types_is_not_reused() {
+        let mut cache = Cache::open_in_memory().expect("cache");
+        cache.put_compound(&compound(), None).expect("compound");
+        cache.put_alias("imatinib", "CHEMBL941").expect("alias");
+        let stored_query = ActivityQuery {
+            standard_types: vec!["Ki".into()],
+            max_records: 5_000,
+        };
+        cache
+            .put_activities(
+                "CHEMBL941",
+                &stored_query,
+                &[record(1)],
+                Some(1),
+                true,
+                None,
+            )
+            .expect("activities");
+
+        let options = RunOptions {
+            offline: true,
+            ..RunOptions::default()
+        };
+        let err = run_compound("imatinib", &options, None, Some(&mut cache), |_| {})
+            .expect_err("different type set");
+        assert!(
+            matches!(err, AppError::OfflineNoActivities { .. }),
+            "got {err:?}"
+        );
+    }
+}

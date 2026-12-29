@@ -1,0 +1,340 @@
+//! Client behaviour against a loopback server replaying the fixtures:
+//! politeness, paging, retries and error mapping.
+
+mod support;
+
+use std::time::Duration;
+
+use chembl_terminal::api::{ActivityQuery, ApiError, ChemblClient, ClientConfig};
+use support::{Reply, TestServer, activity_page, fixture, fixture_activity_count, fixture_reply};
+
+fn fast_client(base_url: String) -> ChemblClient {
+    ChemblClient::new(ClientConfig {
+        base_url,
+        min_request_interval: Duration::from_millis(1),
+        initial_backoff: Duration::from_millis(5),
+        max_backoff: Duration::from_millis(20),
+        request_timeout: Duration::from_secs(10),
+        ..ClientConfig::default()
+    })
+    .expect("client")
+}
+
+fn query() -> ActivityQuery {
+    ActivityQuery {
+        standard_types: vec!["Ki".into(), "Kd".into(), "IC50".into(), "EC50".into()],
+        max_records: 5_000,
+    }
+}
+
+#[test]
+fn requests_identify_this_program_and_ask_for_json() {
+    let server = TestServer::start_with_fixtures();
+    let mut client = fast_client(server.base_url());
+
+    let status = client.status().expect("status");
+    assert_eq!(status.db_version.as_deref(), Some("ChEMBL_37"));
+
+    let seen = server.requests();
+    assert_eq!(seen.len(), 1);
+    let agent = seen[0].user_agent.clone().unwrap_or_default();
+    assert!(
+        agent.starts_with("chembl_terminal/"),
+        "the User-Agent must name this program: {agent:?}"
+    );
+    assert!(
+        agent.contains("ChEMBL"),
+        "the User-Agent must say what it is doing: {agent:?}"
+    );
+    assert_eq!(seen[0].accept.as_deref(), Some("application/json"));
+}
+
+#[test]
+fn only_the_fields_that_are_used_are_requested() {
+    let server = TestServer::start_with_fixtures();
+    let mut client = fast_client(server.base_url());
+    let _ = client
+        .molecule_by_id("CHEMBL941")
+        .expect("molecule")
+        .expect("found");
+
+    let target = &server.requests()[0].target;
+    assert!(
+        target.contains("only="),
+        "field selection missing: {target}"
+    );
+    assert!(
+        target.contains("molecule_chembl_id") && target.contains("molecule_properties"),
+        "{target}"
+    );
+}
+
+#[test]
+fn measurement_types_reach_chembl_in_its_own_spelling() {
+    // ChEMBL matches `standard_type` case sensitively: `KI` returns nothing
+    // where `Ki` returns hundreds of records, so the filter must not be
+    // upper-cased on its way out.
+    let server = TestServer::start_with_fixtures();
+    let mut client = fast_client(server.base_url());
+    let _ = client
+        .activities("CHEMBL941", &query(), |_, _| {})
+        .expect("activities");
+
+    let target = server
+        .requests()
+        .into_iter()
+        .map(|r| r.target)
+        .find(|t| t.contains("/activity.json"))
+        .expect("an activity request");
+    assert!(
+        target.contains("standard_type__in=Ki%2CKd%2CIC50%2CEC50"),
+        "{target}"
+    );
+    assert!(!target.contains("KI%2CKD"), "{target}");
+}
+
+#[test]
+fn one_complete_page_is_fetched_once() {
+    let server = TestServer::start_with_fixtures();
+    let mut client = fast_client(server.base_url());
+
+    let fetched = client
+        .activities("CHEMBL941", &query(), |_, _| {})
+        .expect("activities");
+
+    assert_eq!(fetched.records.len(), fixture_activity_count());
+    assert_eq!(fetched.total_count, Some(fixture_activity_count() as i64));
+    assert!(!fetched.truncated);
+    assert_eq!(fetched.skipped_total(), 0);
+
+    let targets: Vec<String> = server
+        .requests()
+        .into_iter()
+        .map(|r| r.target)
+        .filter(|t| t.contains("/activity.json"))
+        .collect();
+    assert_eq!(
+        targets.len(),
+        1,
+        "a complete first page needs no second request: {targets:?}"
+    );
+    assert!(targets[0].contains("offset=0"), "{:?}", targets[0]);
+    assert!(
+        targets[0].contains("order_by=activity_id"),
+        "paging must be ordered to be stable: {:?}",
+        targets[0]
+    );
+    assert!(targets[0].contains("limit=1000"), "{:?}", targets[0]);
+}
+
+#[test]
+fn paging_walks_every_page_and_de_duplicates() {
+    // Serve the fixture in pages of 120, with an overlapping record between
+    // pages, as a shifting result set would produce.
+    const PAGE: usize = 120;
+    let server = TestServer::start(|target, _| {
+        if !target.contains("/activity.json") {
+            return fixture_reply(target);
+        }
+        let offset: usize = target
+            .split('&')
+            .find_map(|part| part.strip_prefix("offset="))
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0);
+        let mut page: serde_json::Value =
+            serde_json::from_str(&fixture("activity_CHEMBL941_page.json")).expect("fixture");
+        let all = page["activities"].as_array().cloned().unwrap_or_default();
+        let total = all.len();
+        let start = offset
+            .saturating_sub(if offset == 0 { 0 } else { 1 })
+            .min(total);
+        let end = (start + PAGE).min(total);
+        page["activities"] = serde_json::Value::Array(all[start..end].to_vec());
+        page["page_meta"] = serde_json::json!({
+            "limit": PAGE,
+            "offset": offset,
+            "previous": serde_json::Value::Null,
+            "next": if end < total { serde_json::json!("next") } else { serde_json::Value::Null },
+            "total_count": total,
+        });
+        Reply::json(serde_json::to_string(&page).expect("page"))
+    });
+    let mut client = fast_client(server.base_url());
+
+    let fetched = client
+        .activities("CHEMBL941", &query(), |_, _| {})
+        .expect("activities");
+
+    let mut ids: Vec<i64> = fetched.records.iter().map(|r| r.activity_id).collect();
+    let before = ids.len();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(
+        before,
+        ids.len(),
+        "a repeated row must not be counted twice"
+    );
+    assert_eq!(fetched.records.len(), fixture_activity_count());
+
+    let pages = server
+        .requests()
+        .into_iter()
+        .filter(|r| r.target.contains("/activity.json"))
+        .count();
+    assert!(pages >= 3, "the walk must follow every page, saw {pages}");
+}
+
+#[test]
+fn max_records_stops_the_walk_and_says_the_data_is_partial() {
+    let server = TestServer::start(|target, _| {
+        if target.contains("/activity.json") {
+            let offset: usize = target
+                .split('&')
+                .find_map(|part| part.strip_prefix("offset="))
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(0);
+            // Always report a large total, so the walk is genuinely cut short.
+            let mut page: serde_json::Value =
+                serde_json::from_str(&activity_page(offset)).expect("page");
+            page["page_meta"]["total_count"] = serde_json::json!(10_000);
+            return Reply::json(serde_json::to_string(&page).expect("page"));
+        }
+        fixture_reply(target)
+    });
+    let mut client = fast_client(server.base_url());
+
+    let fetched = client
+        .activities(
+            "CHEMBL941",
+            &ActivityQuery {
+                standard_types: vec!["Ki".into()],
+                max_records: 10,
+            },
+            |_, _| {},
+        )
+        .expect("activities");
+
+    assert!(fetched.truncated, "a cut-short walk must be reported");
+    assert_eq!(fetched.total_count, Some(10_000));
+    assert!(fetched.records.len() >= 10);
+}
+
+#[test]
+fn a_429_is_retried_with_backoff_and_then_succeeds() {
+    let server = TestServer::start(|target, count| {
+        if count <= 2 {
+            return Reply::status(429, r#"{"error":"slow down"}"#).with_header("Retry-After", "0");
+        }
+        fixture_reply(target)
+    });
+    let mut client = fast_client(server.base_url());
+
+    let status = client.status().expect("status after retries");
+    assert_eq!(status.db_version.as_deref(), Some("ChEMBL_37"));
+    assert_eq!(server.request_count(), 3, "two retries then success");
+}
+
+#[test]
+fn a_persistent_500_gives_up_with_a_retryable_error() {
+    let server = TestServer::start(|_, _| Reply::status(500, r#"{"error":"boom"}"#));
+    let mut client = fast_client(server.base_url());
+
+    let error = client.status().expect_err("must fail");
+    assert!(error.is_retryable(), "{error}");
+    match error {
+        ApiError::RetriesExhausted {
+            status, attempts, ..
+        } => {
+            assert_eq!(status, 500);
+            assert_eq!(attempts, 4, "one attempt plus three retries");
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+    assert_eq!(server.request_count(), 4);
+}
+
+#[test]
+fn a_404_means_absent_not_broken() {
+    let server = TestServer::start(|_, _| Reply::status(404, "not found"));
+    let mut client = fast_client(server.base_url());
+    assert!(
+        client
+            .molecule_by_id("CHEMBL999999999")
+            .expect("no error")
+            .is_none(),
+        "a missing molecule is not an error"
+    );
+    assert_eq!(server.request_count(), 1, "a 404 must not be retried");
+}
+
+#[test]
+fn a_bad_request_is_not_retried() {
+    let server = TestServer::start(|_, _| Reply::status(400, r#"{"error":"bad"}"#));
+    let mut client = fast_client(server.base_url());
+    let error = client.status().expect_err("must fail");
+    assert!(!error.is_retryable(), "{error}");
+    assert_eq!(server.request_count(), 1);
+}
+
+#[test]
+fn malformed_json_is_an_error_not_a_guess() {
+    let server = TestServer::start(|_, _| Reply::json("{\"chembl_db_version\": [1, 2, 3]}"));
+    let mut client = fast_client(server.base_url());
+    let error = client.status().expect_err("must fail");
+    assert!(matches!(error, ApiError::Decode { .. }), "{error}");
+}
+
+#[test]
+fn a_name_search_falls_back_to_synonyms() {
+    let server = TestServer::start_with_fixtures();
+    let mut client = fast_client(server.base_url());
+
+    let matches = client.molecules_by_name("gleevec", 25).expect("search");
+    let ids: Vec<&str> = matches.iter().map(|c| c.chembl_id.as_str()).collect();
+    assert!(ids.contains(&"CHEMBL941"), "{ids:?}");
+
+    let targets: Vec<String> = server.requests().into_iter().map(|r| r.target).collect();
+    assert!(
+        targets[0].contains("pref_name__iexact"),
+        "preferred names come first: {targets:?}"
+    );
+    assert!(
+        targets[1].contains("molecule_synonym__iexact"),
+        "then synonyms: {targets:?}"
+    );
+}
+
+#[test]
+fn an_unknown_name_yields_no_matches_rather_than_an_error() {
+    let server = TestServer::start(|_, _| Reply::json(fixture("molecule_by_name_none.json")));
+    let mut client = fast_client(server.base_url());
+    assert!(
+        client
+            .molecules_by_name("zzzznotacompound", 25)
+            .expect("search")
+            .is_empty()
+    );
+}
+
+#[test]
+fn plain_http_is_refused_for_anything_but_loopback() {
+    let outcome = ChemblClient::new(ClientConfig {
+        base_url: "http://www.ebi.ac.uk/chembl/api/data".to_string(),
+        ..ClientConfig::default()
+    });
+    match outcome {
+        Ok(_) => panic!("plaintext to a public host must be refused"),
+        Err(error) => assert!(matches!(error, ApiError::InvalidBaseUrl { .. }), "{error}"),
+    }
+}
+
+#[test]
+fn a_compound_name_cannot_be_smuggled_into_the_url_path() {
+    let server = TestServer::start_with_fixtures();
+    let mut client = fast_client(server.base_url());
+    let error = client
+        .molecule_by_id("CHEMBL941/../../../etc/passwd")
+        .expect_err("must refuse");
+    assert!(matches!(error, ApiError::InvalidChemblId(_)), "{error}");
+    assert_eq!(server.request_count(), 0, "nothing may be sent");
+}

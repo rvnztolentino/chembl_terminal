@@ -1,0 +1,283 @@
+//! A tiny loopback HTTP server that replays the saved ChEMBL fixtures.
+//!
+//! It exists so the client's paging, retry and error handling can be tested
+//! without touching the real ChEMBL service.
+
+#![allow(dead_code)]
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+/// One HTTP reply.
+#[derive(Debug, Clone)]
+pub struct Reply {
+    pub status: u16,
+    pub body: String,
+    pub headers: Vec<(String, String)>,
+}
+
+impl Reply {
+    pub fn json(body: impl Into<String>) -> Self {
+        Self {
+            status: 200,
+            body: body.into(),
+            headers: vec![("Content-Type".to_string(), "application/json".to_string())],
+        }
+    }
+
+    pub fn status(status: u16, body: impl Into<String>) -> Self {
+        Self {
+            status,
+            body: body.into(),
+            headers: vec![("Content-Type".to_string(), "application/json".to_string())],
+        }
+    }
+
+    pub fn with_header(mut self, name: &str, value: &str) -> Self {
+        self.headers.push((name.to_string(), value.to_string()));
+        self
+    }
+}
+
+/// A request as the server saw it.
+#[derive(Debug, Clone)]
+pub struct SeenRequest {
+    pub target: String,
+    pub user_agent: Option<String>,
+    pub accept: Option<String>,
+}
+
+pub struct TestServer {
+    pub port: u16,
+    requests: Arc<Mutex<Vec<SeenRequest>>>,
+    shutdown: Arc<AtomicBool>,
+}
+
+impl TestServer {
+    /// Start a server whose handler maps a request target to a reply.
+    pub fn start<F>(handler: F) -> Self
+    where
+        F: Fn(&str, usize) -> Reply + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().expect("local addr").port();
+        let requests: Arc<Mutex<Vec<SeenRequest>>> = Arc::new(Mutex::new(Vec::new()));
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        let thread_requests = Arc::clone(&requests);
+        let thread_shutdown = Arc::clone(&shutdown);
+        let handler = Arc::new(handler);
+
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                if thread_shutdown.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Ok(stream) = stream else { continue };
+                let requests = Arc::clone(&thread_requests);
+                let handler = Arc::clone(&handler);
+                thread::spawn(move || serve_one(stream, requests, handler));
+            }
+        });
+
+        Self {
+            port,
+            requests,
+            shutdown,
+        }
+    }
+
+    /// Serve the saved fixtures: ChEMBL paths map to files under
+    /// `tests/fixtures/`.
+    pub fn start_with_fixtures() -> Self {
+        Self::start(|target, _count| fixture_reply(target))
+    }
+
+    pub fn base_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    pub fn requests(&self) -> Vec<SeenRequest> {
+        self.requests
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn request_count(&self) -> usize {
+        self.requests().len()
+    }
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Relaxed);
+        // Unblock the accept loop.
+        let _ = std::net::TcpStream::connect(("127.0.0.1", self.port));
+    }
+}
+
+fn serve_one<F>(mut stream: TcpStream, requests: Arc<Mutex<Vec<SeenRequest>>>, handler: Arc<F>)
+where
+    F: Fn(&str, usize) -> Reply + Send + Sync + 'static,
+{
+    let mut reader = BufReader::new(match stream.try_clone() {
+        Ok(clone) => clone,
+        Err(_) => return,
+    });
+
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).is_err() || request_line.trim().is_empty() {
+        return;
+    }
+    let target = request_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("/")
+        .to_string();
+
+    let mut user_agent = None;
+    let mut accept = None;
+    let mut content_length = 0usize;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).is_err() || line == "\r\n" || line == "\n" || line.is_empty()
+        {
+            break;
+        }
+        let lower = line.to_ascii_lowercase();
+        if let Some(value) = lower.strip_prefix("user-agent:") {
+            user_agent = Some(line[11..].trim().to_string());
+            let _ = value;
+        } else if let Some(value) = lower.strip_prefix("accept:") {
+            accept = Some(line[7..].trim().to_string());
+            let _ = value;
+        } else if let Some(value) = lower.strip_prefix("content-length:") {
+            content_length = value.trim().parse().unwrap_or(0);
+        }
+    }
+    if content_length > 0 {
+        let mut body = vec![0u8; content_length];
+        let _ = reader.read_exact(&mut body);
+    }
+
+    let count = {
+        let mut guard = match requests.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.push(SeenRequest {
+            target: target.clone(),
+            user_agent,
+            accept,
+        });
+        guard.len()
+    };
+
+    let reply = handler(&target, count);
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        reply.status,
+        reason(reply.status),
+        reply.body.len()
+    );
+    for (name, value) in &reply.headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str("\r\n");
+
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(reply.body.as_bytes());
+    let _ = stream.flush();
+}
+
+fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        404 => "Not Found",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        _ => "Status",
+    }
+}
+
+/// Directory holding the responses captured from the real API.
+pub fn fixtures_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
+}
+
+pub fn fixture(name: &str) -> String {
+    let path = fixtures_dir().join(name);
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("fixture {} is unreadable: {error}", path.display()))
+}
+
+/// Map a request target onto the saved fixtures.
+///
+/// `page_meta` of the activity page is rewritten so the fixture describes
+/// itself as a single complete page; the records themselves are untouched.
+pub fn fixture_reply(target: &str) -> Reply {
+    let path = target.split('?').next().unwrap_or(target);
+    let query = target.split_once('?').map(|(_, q)| q).unwrap_or("");
+
+    if path.ends_with("/status.json") {
+        return Reply::json(fixture("status.json"));
+    }
+    if path.ends_with("/molecule/CHEMBL941.json") {
+        return Reply::json(fixture("molecule_CHEMBL941_only.json"));
+    }
+    if path.ends_with("/target/CHEMBL1862.json") {
+        return Reply::json(fixture("target_CHEMBL1862.json"));
+    }
+    if path.ends_with("/molecule.json") {
+        if query.contains("pref_name__iexact=imatinib") {
+            return Reply::json(fixture("molecule_by_name_imatinib.json"));
+        }
+        if query.contains("molecule_synonym__iexact=gleevec") {
+            return Reply::json(fixture("molecule_by_synonym_gleevec.json"));
+        }
+        return Reply::json(fixture("molecule_by_name_none.json"));
+    }
+    if path.ends_with("/activity.json") {
+        let offset: usize = query
+            .split('&')
+            .find_map(|part| part.strip_prefix("offset="))
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0);
+        return Reply::json(activity_page(offset));
+    }
+    Reply::status(404, "{}")
+}
+
+/// The 300-record fixture as page 0; later offsets are empty, as ChEMBL's
+/// own paging would be once the records run out.
+pub fn activity_page(offset: usize) -> String {
+    let mut page: serde_json::Value =
+        serde_json::from_str(&fixture("activity_CHEMBL941_page.json")).expect("fixture parses");
+    let records = page["activities"].as_array().cloned().unwrap_or_default();
+    let total = records.len();
+
+    if offset >= total {
+        page["activities"] = serde_json::Value::Array(Vec::new());
+    }
+    page["page_meta"] = serde_json::json!({
+        "limit": 1000,
+        "offset": offset,
+        "previous": serde_json::Value::Null,
+        "next": serde_json::Value::Null,
+        "total_count": total,
+    });
+    serde_json::to_string(&page).expect("page serialises")
+}
+
+/// Number of activity records in the page fixture.
+pub fn fixture_activity_count() -> usize {
+    let page: serde_json::Value =
+        serde_json::from_str(&fixture("activity_CHEMBL941_page.json")).expect("fixture parses");
+    page["activities"].as_array().map(Vec::len).unwrap_or(0)
+}

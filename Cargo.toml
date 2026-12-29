@@ -1,0 +1,42 @@
+[package]
+name = "chembl_terminal"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Explore compound-target bioactivity data from ChEMBL in the terminal"
+repository = "https://github.com/rvnztolentino/chembl_terminal"
+readme = "README.md"
+keywords = ["chembl", "bioactivity", "cheminformatics", "cli"]
+categories = ["command-line-utilities", "science"]
+# This crate's own code is MIT. The captured ChEMBL responses under
+# tests/fixtures/ are ChEMBL data under CC BY-SA 3.0 — see
+# tests/fixtures/README.md.
+license = "MIT"
+# Set to true only when you actually want this on crates.io.
+publish = false
+
+[[bin]]
+name = "chembl"
+path = "src/main.rs"
+
+[lib]
+name = "chembl_terminal"
+path = "src/lib.rs"
+
+# Versions pinned to the exact latest stable release at the time of writing
+# (checked against crates.io on 2026-12-29).
+[dependencies]
+clap = { version = "=4.6.10", features = ["derive"] }
+rusqlite = { version = "=0.44.0", features = ["bundled"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+thiserror = "=2.0.27"
+ureq = "=3.6.1"
+
+[dev-dependencies]
+tempfile = "=3.27.0"
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+strip = "symbols"
