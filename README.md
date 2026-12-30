@@ -38,11 +38,33 @@ chembl caffeine --organism "Homo sapiens" --assay-type B --activity-type Ki
 Large compounds can take over a minute on the first run. See `chembl --help`
 for every option.
 
-In the interactive view, press `Enter` to see the records behind a row, `/` to
-search, `f` to filter, `s` to sort, `?` for help and `q` to quit.
+In the interactive view, press `Enter` to see the records behind a row, `p` for
+the protein behind it, `/` to search, `f` to filter, `s` to sort, `?` for help
+and `q` to quit.
+
+## The protein screen
+
+Pressing `p` on a row shows the protein ChEMBL names for that target: what it
+does, its sequence, and where the mutations in these records sit on it. The
+mutated residues are marked, with the selected row's own mutant highlighted.
+
+A mutation is marked only where the sequence holds the residue ChEMBL names.
+Papers sometimes number a different isoform, so anything that disagrees is
+listed with its reason instead of being marked somewhere wrong.
+
+Sequences and descriptions come from [UniProt](https://www.uniprot.org),
+fetched once per protein and cached alongside the activity records.
 
 The cache lives at `~/.cache/chembl-terminal/chembl.sqlite3`. Set
 `CHEMBL_TERMINAL_CACHE` or pass `--cache-path` to move it.
+
+## Data sources
+
+- Compounds, targets and bioactivity records: ChEMBL.
+- Protein sequences and descriptions: UniProt, which is where ChEMBL's
+  accessions and the mutation numbering point.
+
+Every screen says which of the two it is showing, and when it was fetched.
 
 ## Reading results
 
@@ -67,8 +89,11 @@ cargo test
 
 ## Licence and citation
 
-The code is [MIT](LICENSE) licensed. ChEMBL data, including the saved responses
-in `crates/chembl_api/tests/fixtures/`, is
+The code is [MIT](LICENSE) licensed. The data has two licences, and neither is
+the code's.
+
+ChEMBL data, including the saved responses in
+`crates/chembl_api/tests/fixtures/`, is
 [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/). If you use the
 data, keep the ChEMBL IDs, state the release number, and cite:
 
@@ -79,3 +104,11 @@ data, keep the ChEMBL IDs, state the release number, and cite:
   [doi:10.1093/nar/gkad1004](https://doi.org/10.1093/nar/gkad1004)
 - Davies M, et al. ChEMBL web services. *Nucleic Acids Res.* 2015.
   [doi:10.1093/nar/gkv352](https://doi.org/10.1093/nar/gkv352)
+
+Protein sequences and descriptions, including the saved response in
+`tests/fixtures/`, are from UniProt under
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Cite:
+
+- The UniProt Consortium. UniProt: the Universal Protein Knowledgebase in 2025.
+  *Nucleic Acids Res.* 2025.
+  [doi:10.1093/nar/gkae1010](https://doi.org/10.1093/nar/gkae1010)

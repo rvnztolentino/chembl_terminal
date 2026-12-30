@@ -4,7 +4,7 @@
 //! calling [`Explorer::handle_key`].
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::widgets::{ListState, TableState};
@@ -12,7 +12,7 @@ use ratatui::widgets::{ListState, TableState};
 use crate::analysis::{
     ActivityGroup, Analysis, CensoredPolicy, Filters, GroupKey, analyse, exclusion_reason,
 };
-use crate::app::Loaded;
+use crate::app::{Loaded, ProteinInfo, variants_for_target};
 use crate::util::canonical_activity_type;
 use chembl_api::{ActivityRecord, AssayType};
 
@@ -24,6 +24,9 @@ pub enum Screen {
     Search,
     Filters,
     Details,
+    /// The protein behind the selected row: its description, its sequence,
+    /// and where the mutations sit on it.
+    Protein,
     Help,
 }
 
@@ -75,6 +78,14 @@ pub struct DetailRow<'a> {
     pub excluded: Option<&'static str>,
 }
 
+/// What the protein screen is waiting for, if anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProteinRequest {
+    pub target_chembl_id: String,
+    /// `(mutation, accession)` pairs for that target, from the records.
+    pub variants: Vec<(String, Option<String>)>,
+}
+
 pub struct Explorer {
     pub loaded: Loaded,
     pub analysis: Analysis,
@@ -98,6 +109,22 @@ pub struct Explorer {
     /// Set when a key could not do what was asked.
     pub message: Option<&'static str>,
     pub quit: bool,
+    /// Protein data already fetched, by target ChEMBL ID.
+    proteins: HashMap<String, ProteinInfo>,
+    /// Which target the protein screen is showing.
+    pub protein_target: Option<String>,
+    /// Set while a fetch is in flight; the runner clears it.
+    pub protein_loading: bool,
+    /// Why the last protein fetch failed.
+    pub protein_error: Option<String>,
+    pub protein_scroll: usize,
+    /// Whether the protein screen shows UniProt's whole description.
+    pub whole_description: bool,
+    /// A fetch for the runner to perform. Taken with
+    /// [`Explorer::take_protein_request`].
+    protein_request: Option<ProteinRequest>,
+    /// Where the protein screen returns to.
+    behind_protein: Screen,
 }
 
 impl Explorer {
@@ -122,9 +149,69 @@ impl Explorer {
             page: 10,
             message: None,
             quit: false,
+            proteins: HashMap::new(),
+            protein_target: None,
+            protein_loading: false,
+            protein_error: None,
+            protein_scroll: 0,
+            whole_description: false,
+            protein_request: None,
+            behind_protein: Screen::Results,
         };
         explorer.arrange(None);
         explorer
+    }
+
+    // ------------------------------------------------------------- proteins
+
+    /// The protein data on show, once it has arrived.
+    pub fn protein_info(&self) -> Option<&ProteinInfo> {
+        self.proteins.get(self.protein_target.as_deref()?)
+    }
+
+    /// A fetch the runner should perform, if one is pending.
+    pub fn take_protein_request(&mut self) -> Option<ProteinRequest> {
+        self.protein_request.take()
+    }
+
+    /// Hand finished protein data to the explorer.
+    pub fn put_protein(&mut self, target_chembl_id: &str, info: ProteinInfo) {
+        self.proteins.insert(target_chembl_id.to_string(), info);
+        self.protein_loading = false;
+        self.protein_error = None;
+    }
+
+    /// Report a failed fetch, which the protein screen then explains.
+    pub fn protein_failed(&mut self, message: impl Into<String>) {
+        self.protein_loading = false;
+        self.protein_error = Some(message.into());
+    }
+
+    /// Open the protein screen for the selected row, fetching if needed.
+    fn open_protein(&mut self) {
+        let Some(group) = self.selected_group() else {
+            self.message = Some("Select a row first.");
+            return;
+        };
+        let target_chembl_id = group.key.target.chembl_id.clone();
+        self.behind_protein = self.screen;
+        self.screen = Screen::Protein;
+        self.protein_scroll = 0;
+        self.protein_error = None;
+        self.protein_target = Some(target_chembl_id.clone());
+        if self.proteins.contains_key(&target_chembl_id) {
+            return;
+        }
+        self.protein_loading = true;
+        self.protein_request = Some(ProteinRequest {
+            variants: variants_for_target(&self.loaded.records, &target_chembl_id),
+            target_chembl_id,
+        });
+    }
+
+    /// The mutant form of the selected row, which the sequence marks out.
+    pub fn selected_variant(&self) -> Option<&str> {
+        self.selected_group()?.key.variant.as_deref()
     }
 
     /// The screen under the help text, or the current one.
@@ -211,6 +298,7 @@ impl Explorer {
                 Screen::Results => self.results_key(code),
                 Screen::Filters => self.filters_key(code),
                 Screen::Details => self.details_key(code),
+                Screen::Protein => self.protein_key(code),
                 Screen::Help => self.help_key(code),
                 Screen::Search => {}
             },
@@ -228,6 +316,7 @@ impl Explorer {
                 self.rearrange();
             }
             KeyCode::Char('/') => self.screen = Screen::Search,
+            KeyCode::Char('p') => self.open_protein(),
             KeyCode::Char('f') => self.screen = Screen::Filters,
             KeyCode::Char('r') => self.reset(),
             KeyCode::Char('s') => {
@@ -286,11 +375,29 @@ impl Explorer {
     fn details_key(&mut self, code: KeyCode) {
         match code {
             KeyCode::Esc => self.screen = Screen::Results,
+            KeyCode::Char('p') => self.open_protein(),
             code => {
                 let len = self.selected_group().map_or(0, |g| g.n_records);
                 let next = moved(self.details.selected(), code, len, self.page);
                 self.details.select(next);
             }
+        }
+    }
+
+    fn protein_key(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Esc | KeyCode::Char('p') => self.screen = self.behind_protein,
+            KeyCode::Char('m') => self.whole_description = !self.whole_description,
+            KeyCode::Down | KeyCode::Char('j') => self.protein_scroll += 1,
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.protein_scroll = self.protein_scroll.saturating_sub(1);
+            }
+            KeyCode::PageDown => self.protein_scroll += self.page,
+            KeyCode::PageUp => self.protein_scroll = self.protein_scroll.saturating_sub(self.page),
+            KeyCode::Home | KeyCode::Char('g') => self.protein_scroll = 0,
+            // Drawing clamps this to the last page.
+            KeyCode::End | KeyCode::Char('G') => self.protein_scroll = usize::MAX / 2,
+            _ => {}
         }
     }
 

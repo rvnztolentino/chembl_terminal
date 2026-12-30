@@ -10,6 +10,7 @@ pub mod view;
 
 use std::io;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -17,8 +18,12 @@ use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
 
 use crate::analysis::Filters;
-use crate::app::{AppError, Loaded};
-use state::Explorer;
+use crate::app::{AppError, Loaded, ProteinInfo};
+use state::{Explorer, ProteinRequest};
+
+/// Fetches the protein behind a target, on demand. Called from a worker
+/// thread, one request at a time, so the UI never blocks on the network.
+pub type ProteinLoad = Box<dyn FnMut(&ProteinRequest) -> Result<ProteinInfo, AppError> + Send>;
 
 /// How often the loading screen updates its clock and checks for news.
 const TICK: Duration = Duration::from_millis(100);
@@ -41,12 +46,12 @@ enum News {
 ///
 /// `load` receives a callback for progress messages. The terminal is restored
 /// however this returns, including on a panic.
-pub fn run<L>(query: &str, filters: Filters, load: L) -> io::Result<Outcome>
+pub fn run<L>(query: &str, filters: Filters, load: L, proteins: ProteinLoad) -> io::Result<Outcome>
 where
     L: FnOnce(&mut dyn FnMut(&str)) -> Result<Loaded, AppError> + Send + 'static,
 {
     let mut terminal = ratatui::try_init()?;
-    let outcome = session(&mut terminal, query, filters, load);
+    let outcome = session(&mut terminal, query, filters, load, proteins);
     ratatui::restore();
     outcome
 }
@@ -56,6 +61,7 @@ fn session<L>(
     query: &str,
     filters: Filters,
     load: L,
+    proteins: ProteinLoad,
 ) -> io::Result<Outcome>
 where
     L: FnOnce(&mut dyn FnMut(&str)) -> Result<Loaded, AppError> + Send + 'static,
@@ -77,8 +83,40 @@ where
     };
 
     let mut explorer = Explorer::new(loaded, filters);
+    let proteins = Arc::new(Mutex::new(proteins));
+    let mut pending: Option<Receiver<ProteinNews>> = None;
+
     while !explorer.quit {
         terminal.draw(|frame| view::draw(frame, &mut explorer))?;
+
+        if let Some(request) = explorer.take_protein_request() {
+            pending = Some(start_protein_fetch(Arc::clone(&proteins), request));
+            continue;
+        }
+
+        if let Some(news) = &pending {
+            match news.try_recv() {
+                Ok((target, Ok(info))) => {
+                    explorer.put_protein(&target, *info);
+                    pending = None;
+                }
+                Ok((_, Err(message))) => {
+                    explorer.protein_failed(message);
+                    pending = None;
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    explorer.protein_failed("the lookup stopped unexpectedly");
+                    pending = None;
+                }
+            }
+            // Keep the clock and the arriving answer moving while the user
+            // presses nothing.
+            if !event::poll(TICK)? {
+                continue;
+            }
+        }
+
         // Other events, such as a resize, still lead to a redraw.
         if let Event::Key(key) = event::read()?
             && !key.is_release()
@@ -87,6 +125,28 @@ where
         }
     }
     Ok(Outcome::Quit)
+}
+
+/// The target asked about, and what came back.
+type ProteinNews = (String, Result<Box<ProteinInfo>, String>);
+
+fn start_protein_fetch(
+    proteins: Arc<Mutex<ProteinLoad>>,
+    request: ProteinRequest,
+) -> Receiver<ProteinNews> {
+    let (sender, receiver) = mpsc::channel();
+    // Never joined: if the user quits first, the process simply ends.
+    thread::spawn(move || {
+        let target = request.target_chembl_id.clone();
+        let result = match proteins.lock() {
+            Ok(mut load) => load(&request)
+                .map(Box::new)
+                .map_err(|error| error.to_string()),
+            Err(_) => Err("an earlier lookup failed, so no more can be made".to_string()),
+        };
+        let _ = sender.send((target, result));
+    });
+    receiver
 }
 
 /// Show progress until loading ends. `None` means the user quit.

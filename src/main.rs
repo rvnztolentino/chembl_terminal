@@ -10,9 +10,10 @@ use clap::{CommandFactory, Parser};
 
 use chembl_api::{ChemblClient, ClientConfig};
 use chembl_terminal::analysis::Filters;
-use chembl_terminal::app::{AppError, load_compound, run_compound};
+use chembl_terminal::app::{AppError, ProteinFetcher, load_compound, run_compound};
 use chembl_terminal::cache::{Cache, CacheError, default_cache_path};
 use chembl_terminal::ui::{json, text, tui};
+use chembl_terminal::uniprot::{UniprotClient, UniprotConfig};
 use chembl_terminal::util::{format_age, format_utc, now_unix};
 use chembl_terminal::{
     ATTRIBUTION_NOTE, CITATION_DATABASE, CITATION_PRIMARY, CITATION_WEB_SERVICES, LICENSE_NAME,
@@ -135,11 +136,31 @@ fn run_tui(query: &str, source: &SourceArgs) -> Result<(), Failure> {
         .to_run_options(filters.clone())
         .map_err(|message| Failure::new(message, exit::USAGE))?;
     let (mut client, mut cache) = open_sources(source)?;
+    // The protein lookups happen while the explorer is open, long after the
+    // records have loaded, so they get their own client and cache handle.
+    let (protein_client, protein_cache) = open_sources(source)?;
+    let uniprot = if source.offline {
+        None
+    } else {
+        Some(
+            UniprotClient::new(UniprotConfig {
+                max_retries: source.max_retries,
+                ..UniprotConfig::new(user_agent())
+            })
+            .map_err(|error| Failure::new(error.to_string(), exit::USAGE))?,
+        )
+    };
+    let mut proteins = ProteinFetcher::new(protein_client, uniprot, protein_cache, options.max_age);
+    let load_protein: tui::ProteinLoad =
+        Box::new(move |request| proteins.load(&request.target_chembl_id, &request.variants));
 
     let term = query.to_string();
-    let outcome = tui::run(query, filters, move |progress| {
-        load_compound(&term, &options, client.as_mut(), cache.as_mut(), progress)
-    })
+    let outcome = tui::run(
+        query,
+        filters,
+        move |progress| load_compound(&term, &options, client.as_mut(), cache.as_mut(), progress),
+        load_protein,
+    )
     .map_err(|error| Failure::new(format!("the terminal UI failed: {error}"), exit::FAILED))?;
 
     match outcome {
@@ -208,8 +229,9 @@ fn run_cache_command(action: &CacheAction, cache_path: Option<PathBuf>) -> Resul
             let stats = cache.stats()?;
             println!("Cache      {}", cache.path().display());
             println!(
-                "Contents   {} compound(s) · {} activity record(s) · {} cached fetch(es)",
-                stats.compounds, stats.activities, stats.fetches
+                "Contents   {} compound(s) · {} activity record(s) · {} cached fetch(es) · \
+                 {} protein(s)",
+                stats.compounds, stats.activities, stats.fetches, stats.proteins
             );
             match (stats.newest_fetch, stats.oldest_fetch) {
                 (Some(newest), Some(oldest)) => {

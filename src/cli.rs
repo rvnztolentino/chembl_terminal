@@ -45,6 +45,11 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Explore a compound's results interactively.
+    ///
+    /// Press `p` on a row for the protein behind that target, with the
+    /// mutations in the records marked on its sequence. Sequences and
+    /// descriptions come from UniProt (CC BY 4.0); everything else comes
+    /// from ChEMBL.
     Tui {
         /// Compound name, trade name or ChEMBL ID (e.g. imatinib, CHEMBL941).
         #[arg(value_name = "COMPOUND")]

@@ -51,7 +51,10 @@ pub use client::{
     ActivityFetch, ActivityQuery, ChemblClient, ChemblStatus, ClientConfig, DEFAULT_BASE_URL,
     MAX_PAGE_SIZE, default_user_agent, looks_like_chembl_id, normalise_chembl_id,
 };
-pub use domain::{ActivityRecord, AssayType, Compound, CompoundProperties, Relation, TargetRef};
+pub use domain::{
+    ActivityRecord, AssayType, Compound, CompoundProperties, Relation, TargetDetail, TargetProtein,
+    TargetRef,
+};
 pub use error::ApiError;
 pub use raw::SkipReason;
 

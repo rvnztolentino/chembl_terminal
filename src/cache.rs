@@ -11,12 +11,16 @@ use std::time::Duration;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use thiserror::Error;
 
+use crate::uniprot::ProteinEntry;
 use crate::util::now_unix;
 use chembl_api::ActivityQuery;
-use chembl_api::{ActivityRecord, AssayType, Compound, CompoundProperties, Relation, TargetRef};
+use chembl_api::{
+    ActivityRecord, AssayType, Compound, CompoundProperties, Relation, TargetDetail, TargetProtein,
+    TargetRef,
+};
 
 /// Bumped whenever the table layout changes; an older file is rebuilt.
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 #[derive(Debug, Error)]
 pub enum CacheError {
@@ -126,7 +130,10 @@ impl Cache {
                 "DROP TABLE IF EXISTS activity;
                  DROP TABLE IF EXISTS activity_fetch;
                  DROP TABLE IF EXISTS compound;
-                 DROP TABLE IF EXISTS compound_alias;",
+                 DROP TABLE IF EXISTS compound_alias;
+                 DROP TABLE IF EXISTS target_detail;
+                 DROP TABLE IF EXISTS target_protein;
+                 DROP TABLE IF EXISTS protein;",
             )?;
         }
 
@@ -153,6 +160,7 @@ impl Cache {
                  assay_chembl_id           TEXT,
                  assay_type                TEXT NOT NULL,
                  assay_variant_mutation    TEXT,
+                 assay_variant_accession   TEXT,
                  target_chembl_id          TEXT NOT NULL,
                  target_pref_name          TEXT,
                  target_organism           TEXT,
@@ -172,6 +180,32 @@ impl Cache {
              );
              CREATE INDEX IF NOT EXISTS activity_by_molecule
                  ON activity (molecule_chembl_id, standard_type);
+             CREATE TABLE IF NOT EXISTS target_detail (
+                 target_chembl_id TEXT PRIMARY KEY,
+                 pref_name        TEXT,
+                 organism         TEXT,
+                 target_type      TEXT,
+                 fetched_at       INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS target_protein (
+                 target_chembl_id TEXT NOT NULL,
+                 accession        TEXT NOT NULL,
+                 description      TEXT,
+                 relationship     TEXT,
+                 ordinal          INTEGER NOT NULL,
+                 PRIMARY KEY (target_chembl_id, accession)
+             );
+             CREATE TABLE IF NOT EXISTS protein (
+                 accession       TEXT PRIMARY KEY,
+                 gene            TEXT,
+                 name            TEXT,
+                 organism        TEXT,
+                 reviewed        INTEGER NOT NULL,
+                 function        TEXT,
+                 sequence        TEXT NOT NULL,
+                 uniprot_release TEXT,
+                 fetched_at      INTEGER NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS activity_fetch (
                  molecule_chembl_id TEXT NOT NULL,
                  type_set           TEXT NOT NULL,
@@ -330,9 +364,9 @@ impl Cache {
                      target_organism, standard_type, standard_relation, standard_value,
                      standard_units, standard_upper_value, standard_text_value, pchembl_value,
                      data_validity_comment, potential_duplicate, activity_comment,
-                     document_chembl_id, document_year, fetched_at
+                     document_chembl_id, document_year, fetched_at, assay_variant_accession
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-                           ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+                           ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
             )?;
             for record in records {
                 stmt.execute(params![
@@ -358,6 +392,7 @@ impl Cache {
                     record.document_chembl_id,
                     record.document_year,
                     fetched_at,
+                    record.assay_variant_accession,
                 ])?;
             }
 
@@ -471,7 +506,7 @@ impl Cache {
                     target_organism, standard_type, standard_relation, standard_value,
                     standard_units, standard_upper_value, standard_text_value, pchembl_value,
                     data_validity_comment, potential_duplicate, activity_comment,
-                    document_chembl_id, document_year
+                    document_chembl_id, document_year, assay_variant_accession
              FROM activity WHERE molecule_chembl_id = ?1 ORDER BY activity_id",
         )?;
         let rows = stmt.query_map(params![molecule_chembl_id], |row| {
@@ -483,6 +518,7 @@ impl Cache {
                 assay_chembl_id: row.get(3)?,
                 assay_type: AssayType::from_code(&row.get::<_, String>(4)?),
                 assay_variant_mutation: row.get(5)?,
+                assay_variant_accession: row.get(21)?,
                 target: TargetRef {
                     chembl_id: row.get(6)?,
                     pref_name: row.get(7)?,
@@ -510,6 +546,169 @@ impl Cache {
         Ok(records)
     }
 
+    // ------------------------------------------------------------- proteins
+
+    /// Store a target with the proteins ChEMBL names for it.
+    pub fn put_target_detail(&mut self, detail: &TargetDetail) -> Result<(), CacheError> {
+        let fetched_at = now_unix();
+        let tx: Transaction<'_> = self.conn.transaction()?;
+        {
+            tx.execute(
+                "INSERT INTO target_detail
+                     (target_chembl_id, pref_name, organism, target_type, fetched_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(target_chembl_id) DO UPDATE SET
+                     pref_name = excluded.pref_name,
+                     organism = excluded.organism,
+                     target_type = excluded.target_type,
+                     fetched_at = excluded.fetched_at",
+                params![
+                    detail.target.chembl_id,
+                    detail.target.pref_name,
+                    detail.target.organism,
+                    detail.target_type,
+                    fetched_at,
+                ],
+            )?;
+            // Replaced wholesale, so a component ChEMBL has dropped does not
+            // linger beside the current ones.
+            tx.execute(
+                "DELETE FROM target_protein WHERE target_chembl_id = ?1",
+                params![detail.target.chembl_id],
+            )?;
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO target_protein
+                     (target_chembl_id, accession, description, relationship, ordinal)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for (ordinal, protein) in detail.proteins.iter().enumerate() {
+                stmt.execute(params![
+                    detail.target.chembl_id,
+                    protein.accession,
+                    protein.description,
+                    protein.relationship,
+                    ordinal as i64,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Read a cached target and its proteins, with when it was fetched.
+    pub fn get_target_detail(
+        &self,
+        target_chembl_id: &str,
+    ) -> Result<Option<(TargetDetail, i64)>, CacheError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT pref_name, organism, target_type, fetched_at
+                 FROM target_detail WHERE target_chembl_id = ?1",
+                params![target_chembl_id],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((pref_name, organism, target_type, fetched_at)) = row else {
+            return Ok(None);
+        };
+
+        let mut stmt = self.conn.prepare(
+            "SELECT accession, description, relationship
+             FROM target_protein WHERE target_chembl_id = ?1 ORDER BY ordinal",
+        )?;
+        let rows = stmt.query_map(params![target_chembl_id], |row| {
+            Ok(TargetProtein {
+                accession: row.get(0)?,
+                description: row.get(1)?,
+                relationship: row.get(2)?,
+            })
+        })?;
+        let mut proteins = Vec::new();
+        for protein in rows {
+            proteins.push(protein?);
+        }
+
+        Ok(Some((
+            TargetDetail {
+                target: TargetRef {
+                    chembl_id: target_chembl_id.to_string(),
+                    pref_name,
+                    organism,
+                },
+                target_type,
+                proteins,
+            },
+            fetched_at,
+        )))
+    }
+
+    /// Store one protein sequence and description from UniProt.
+    pub fn put_protein(&self, entry: &ProteinEntry) -> Result<(), CacheError> {
+        self.conn.execute(
+            "INSERT INTO protein
+                 (accession, gene, name, organism, reviewed, function, sequence,
+                  uniprot_release, fetched_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(accession) DO UPDATE SET
+                 gene = excluded.gene,
+                 name = excluded.name,
+                 organism = excluded.organism,
+                 reviewed = excluded.reviewed,
+                 function = excluded.function,
+                 sequence = excluded.sequence,
+                 uniprot_release = excluded.uniprot_release,
+                 fetched_at = excluded.fetched_at",
+            params![
+                entry.accession,
+                entry.gene,
+                entry.name,
+                entry.organism,
+                i64::from(entry.reviewed),
+                entry.function,
+                entry.sequence,
+                entry.release,
+                now_unix(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Read a cached protein, with when it was fetched.
+    pub fn get_protein(&self, accession: &str) -> Result<Option<(ProteinEntry, i64)>, CacheError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT accession, gene, name, organism, reviewed, function, sequence,
+                        uniprot_release, fetched_at
+                 FROM protein WHERE accession = ?1",
+                params![accession],
+                |row| {
+                    Ok((
+                        ProteinEntry {
+                            accession: row.get(0)?,
+                            gene: row.get(1)?,
+                            name: row.get(2)?,
+                            organism: row.get(3)?,
+                            reviewed: row.get::<_, i64>(4)? != 0,
+                            function: row.get(5)?,
+                            sequence: row.get(6)?,
+                            release: row.get(7)?,
+                        },
+                        row.get::<_, i64>(8)?,
+                    ))
+                },
+            )
+            .optional()?)
+    }
+
     /// Counts for `chembl cache status`.
     pub fn stats(&self) -> Result<CacheStats, CacheError> {
         let compounds: i64 = self
@@ -521,6 +720,9 @@ impl Cache {
         let fetches: i64 =
             self.conn
                 .query_row("SELECT COUNT(*) FROM activity_fetch", [], |row| row.get(0))?;
+        let proteins: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM protein", [], |row| row.get(0))?;
         let newest: Option<i64> =
             self.conn
                 .query_row("SELECT MAX(fetched_at) FROM activity_fetch", [], |row| {
@@ -535,6 +737,7 @@ impl Cache {
             compounds,
             activities,
             fetches,
+            proteins,
             newest_fetch: newest,
             oldest_fetch: oldest,
         })
@@ -573,7 +776,10 @@ impl Cache {
             "DELETE FROM activity;
              DELETE FROM activity_fetch;
              DELETE FROM compound;
-             DELETE FROM compound_alias;",
+             DELETE FROM compound_alias;
+             DELETE FROM target_detail;
+             DELETE FROM target_protein;
+             DELETE FROM protein;",
         )?;
         Ok(())
     }
@@ -584,6 +790,8 @@ pub struct CacheStats {
     pub compounds: i64,
     pub activities: i64,
     pub fetches: i64,
+    /// Protein sequences and descriptions held for the protein screen.
+    pub proteins: i64,
     pub newest_fetch: Option<i64>,
     pub oldest_fetch: Option<i64>,
 }
@@ -657,6 +865,7 @@ mod tests {
             assay_chembl_id: Some("CHEMBL846551".to_string()),
             assay_type: AssayType::Binding,
             assay_variant_mutation: Some("T315I".to_string()),
+            assay_variant_accession: Some("P00519".to_string()),
             target: TargetRef {
                 chembl_id: "CHEMBL1862".to_string(),
                 pref_name: Some("Tyrosine-protein kinase ABL1".to_string()),

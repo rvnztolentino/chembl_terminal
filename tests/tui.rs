@@ -6,15 +6,21 @@ mod support;
 
 use std::time::Duration;
 
-use chembl_api::{ChemblClient, ClientConfig};
+use chembl_api::{ChemblClient, ClientConfig, TargetRef};
 use chembl_terminal::analysis::{CensoredPolicy, Filters};
-use chembl_terminal::app::{Loaded, RunOptions, load_compound};
+use chembl_terminal::app::{
+    DataSource, Loaded, ProteinInfo, RunOptions, TargetProteinInfo, load_compound,
+    variants_for_target,
+};
+use chembl_terminal::protein::place;
 use chembl_terminal::ui::tui::state::{Explorer, FilterItem, Screen, Sort};
 use chembl_terminal::ui::tui::view::{MIN_HEIGHT, MIN_WIDTH, draw, draw_loading};
-use chembl_terminal::util::format_value;
+use chembl_terminal::uniprot::{ProteinEntry, UniprotClient, UniprotConfig};
+use chembl_terminal::util::{format_value, now_unix};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::style::Modifier;
 use support::TestServer;
 
 fn loaded() -> Loaded {
@@ -47,6 +53,84 @@ fn type_keys(explorer: &mut Explorer, keys: &str) {
     for c in keys.chars() {
         press(explorer, KeyCode::Char(c));
     }
+}
+
+/// The protein data `p` would fetch for ABL1, built from the saved UniProt
+/// response rather than invented: the sequence is the real one, so every
+/// mutation has to land on its own residue.
+fn abl1_protein(explorer: &Explorer) -> ProteinInfo {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/uniprot_P00519_P11274.json");
+    let body = std::fs::read_to_string(&path).expect("UniProt fixture");
+    let server = TestServer::start(move |_target, _count| support::Reply::json(body.clone()));
+    let mut client = UniprotClient::new(UniprotConfig {
+        base_url: server.base_url(),
+        min_request_interval: Duration::from_millis(1),
+        ..UniprotConfig::new("chembl_terminal test")
+    })
+    .expect("client");
+    let entry: ProteinEntry = client
+        .proteins(&["P00519".to_string()])
+        .expect("entries")
+        .into_iter()
+        .find(|entry| entry.accession == "P00519")
+        .expect("P00519");
+
+    let variants: Vec<String> = variants_for_target(&explorer.loaded.records, "CHEMBL1862")
+        .into_iter()
+        .map(|(mutation, _)| mutation)
+        .collect();
+    assert!(
+        variants.iter().any(|v| v == "T315I"),
+        "the records must contain T315I: {variants:?}"
+    );
+
+    ProteinInfo {
+        target: TargetRef {
+            chembl_id: "CHEMBL1862".to_string(),
+            pref_name: Some("Tyrosine-protein kinase ABL1".to_string()),
+            organism: Some("Homo sapiens".to_string()),
+        },
+        target_type: Some("SINGLE PROTEIN".to_string()),
+        proteins: vec![TargetProteinInfo {
+            mutations: place(&variants, &entry.sequence),
+            entry,
+            chembl_description: Some("Tyrosine-protein kinase ABL1".to_string()),
+            relationship: Some("SINGLE PROTEIN".to_string()),
+        }],
+        unknown_accessions: Vec::new(),
+        unattributed: Vec::new(),
+        source: DataSource::Network,
+        fetched_at: now_unix(),
+    }
+}
+
+/// Select the ABL1 row for `variant`, whatever the measurement type.
+fn select_abl1_variant(explorer: &mut Explorer, variant: Option<&str>) {
+    let at = explorer
+        .rows
+        .iter()
+        .position(|&i| {
+            let key = &explorer.analysis.groups[i].key;
+            key.target.chembl_id == "CHEMBL1862" && key.variant.as_deref() == variant
+        })
+        .unwrap_or_else(|| panic!("an ABL1 row for {variant:?}"));
+    explorer.table.select(Some(at));
+}
+
+/// The characters drawn with a modifier, in screen order. On the protein
+/// screen these are the marked residues: nothing else there is styled.
+fn marked_chars(explorer: &mut Explorer, width: u16, height: u16, modifier: Modifier) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
+    terminal.draw(|frame| draw(frame, explorer)).expect("draw");
+    terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .filter(|cell| cell.modifier.contains(modifier))
+        .map(|cell| cell.symbol())
+        .collect()
 }
 
 fn screen(explorer: &mut Explorer, width: u16, height: u16) -> String {
@@ -463,6 +547,272 @@ fn help_opens_over_any_screen_and_scrolls_to_the_citations() {
 }
 
 #[test]
+fn pressing_p_asks_for_the_protein_behind_the_selected_row() {
+    let mut explorer = explorer();
+    select_abl1_variant(&mut explorer, Some("T315I"));
+    press(&mut explorer, KeyCode::Char('p'));
+    assert_eq!(explorer.screen, Screen::Protein);
+    assert!(explorer.protein_loading);
+
+    let text = screen(&mut explorer, 80, 24);
+    assert!(text.contains("Looking up the protein"), "{text}");
+
+    let request = explorer.take_protein_request().expect("a request");
+    assert_eq!(request.target_chembl_id, "CHEMBL1862");
+    assert!(
+        request
+            .variants
+            .contains(&("T315I".to_string(), Some("P00519".to_string()))),
+        "the mutation and its accession come from the records: {:?}",
+        request.variants
+    );
+    assert!(
+        explorer.take_protein_request().is_none(),
+        "one request per press"
+    );
+
+    // Asking again for a target already fetched needs no second request.
+    let info = abl1_protein(&explorer);
+    explorer.put_protein("CHEMBL1862", info);
+    press(&mut explorer, KeyCode::Esc);
+    press(&mut explorer, KeyCode::Char('p'));
+    assert!(!explorer.protein_loading);
+    assert!(explorer.take_protein_request().is_none());
+}
+
+#[test]
+fn the_protein_screen_describes_the_protein_and_marks_its_mutations() {
+    let mut explorer = explorer();
+    select_abl1_variant(&mut explorer, Some("T315I"));
+    press(&mut explorer, KeyCode::Char('p'));
+    let info = abl1_protein(&explorer);
+    explorer.put_protein("CHEMBL1862", info);
+
+    let text = screen(&mut explorer, 100, 44);
+    for expected in [
+        "Tyrosine-protein kinase ABL1",
+        "CHEMBL1862",
+        "ABL1",
+        "UniProt P00519",
+        "reviewed (Swiss-Prot)",
+        "1130 residues",
+        // UniProt's own description, which ChEMBL does not serve.
+        "What it does: Non-receptor tyrosine-protein kinase",
+        "T315I (315)",
+        "This row's mutant — T315I: threonine (T) 315 replaced by isoleucine (I)",
+        // The sequence itself, numbered from 1.
+        "MLEICLKLVG",
+        // The sequence is the reference one; the mutant's own is not shown.
+        "not the mutant's own",
+        "CC BY 4.0",
+    ] {
+        assert!(text.contains(expected), "`{expected}` missing:\n{text}");
+    }
+
+    // Both residues ChEMBL records at 315 are listed, since T315I and T315N
+    // are different mutants of the same position. (The list wraps, so only
+    // the label is matched here.)
+    assert!(text.contains("T315N"), "{text}");
+
+    // UniProt's description runs to paragraphs; the screen opens with its
+    // first sentences and says where the rest is.
+    assert!(
+        text.contains("Press m for UniProt's full description"),
+        "{text}"
+    );
+    press(&mut explorer, KeyCode::Char('m'));
+    let whole = screen(&mut explorer, 100, 44);
+    assert!(
+        whole.contains("Phosphorylation of WASF3 is critical"),
+        "m shows the rest of what UniProt wrote:\n{whole}"
+    );
+    assert!(
+        !whole.contains("PubMed:22810897"),
+        "UniProt's inline citations are dropped from the prose:\n{whole}"
+    );
+}
+
+#[test]
+fn a_mutant_chembl_cannot_name_is_listed_rather_than_marked() {
+    let mut explorer = explorer();
+    select_abl1_variant(&mut explorer, Some("T315I"));
+    press(&mut explorer, KeyCode::Char('p'));
+    let mut info = abl1_protein(&explorer);
+    let sequence = info.proteins[0].entry.sequence.clone();
+    info.proteins[0].mutations = place(
+        &[
+            "T315I".to_string(),
+            "UNDEFINED MUTATION".to_string(),
+            "deletion of exon 4".to_string(),
+        ],
+        &sequence,
+    );
+    explorer.put_protein("CHEMBL1862", info);
+
+    let text = screen(&mut explorer, 100, 44);
+    assert!(
+        text.contains("ChEMBL does not say which residue changed"),
+        "{text}"
+    );
+    assert!(
+        text.contains("not written as a single substitution"),
+        "{text}"
+    );
+    let marked = marked_chars(&mut explorer, 100, 80, Modifier::REVERSED);
+    assert_eq!(
+        marked, "T",
+        "only the one mutation with a position is marked"
+    );
+}
+
+#[test]
+fn the_marked_residue_is_the_one_the_sequence_holds() {
+    let mut explorer = explorer();
+    select_abl1_variant(&mut explorer, Some("T315I"));
+    press(&mut explorer, KeyCode::Char('p'));
+    let info = abl1_protein(&explorer);
+    let placed = info.proteins[0].mutations.positions();
+    assert!(placed.contains(&315));
+    explorer.put_protein("CHEMBL1862", info);
+
+    // Tall enough for the whole sequence, then read back what was marked.
+    let here = marked_chars(&mut explorer, 100, 80, Modifier::REVERSED);
+    assert_eq!(here, "T", "only threonine 315 is this row's own mutation");
+
+    let others = marked_chars(&mut explorer, 100, 80, Modifier::UNDERLINED);
+    assert_eq!(
+        others.chars().count(),
+        placed.len() - 1,
+        "every other mutated residue in these records is marked: {others}"
+    );
+    assert!(
+        others.chars().all(|c| c.is_ascii_uppercase()),
+        "only residues are marked: {others}"
+    );
+}
+
+#[test]
+fn a_row_with_no_mutant_still_shows_the_protein() {
+    let mut explorer = explorer();
+    select_abl1_variant(&mut explorer, None);
+    press(&mut explorer, KeyCode::Char('p'));
+    let info = abl1_protein(&explorer);
+    explorer.put_protein("CHEMBL1862", info);
+    let text = screen(&mut explorer, 100, 44);
+    assert!(text.contains("UniProt P00519"), "{text}");
+    assert!(
+        !text.contains("This row's mutant"),
+        "this row is not a mutant:\n{text}"
+    );
+    assert!(text.contains("Mutated residues marked below"), "{text}");
+    let here = marked_chars(&mut explorer, 100, 80, Modifier::REVERSED);
+    assert!(
+        here.is_empty(),
+        "nothing is this row's own mutation: {here}"
+    );
+}
+
+#[test]
+fn a_target_with_no_protein_says_so() {
+    let mut explorer = explorer();
+    press(&mut explorer, KeyCode::Char('p'));
+    let target = explorer
+        .protein_target
+        .clone()
+        .expect("a target was asked for");
+    explorer.take_protein_request();
+    explorer.put_protein(
+        &target,
+        ProteinInfo {
+            target: TargetRef {
+                chembl_id: target.clone(),
+                pref_name: Some("K562".to_string()),
+                organism: Some("Homo sapiens".to_string()),
+            },
+            target_type: Some("CELL-LINE".to_string()),
+            proteins: Vec::new(),
+            unknown_accessions: Vec::new(),
+            unattributed: Vec::new(),
+            source: DataSource::Cache,
+            fetched_at: now_unix(),
+        },
+    );
+    let text = screen(&mut explorer, 90, 30);
+    assert!(text.contains("ChEMBL records no protein"), "{text}");
+    assert!(text.contains("CELL-LINE"), "{text}");
+    assert!(
+        !text.contains("UniProt"),
+        "nothing here came from UniProt, so it is not credited:\n{text}"
+    );
+}
+
+#[test]
+fn a_failed_protein_lookup_is_explained_and_recoverable() {
+    let mut explorer = explorer();
+    press(&mut explorer, KeyCode::Char('p'));
+    explorer.take_protein_request();
+    explorer.protein_failed("offline: the protein for CHEMBL1862 is not in the cache");
+    let text = screen(&mut explorer, 90, 30);
+    assert!(text.contains("is not in the cache"), "{text}");
+    assert!(!explorer.protein_loading);
+
+    press(&mut explorer, KeyCode::Esc);
+    assert_eq!(explorer.screen, Screen::Results, "Esc returns to the rows");
+    press(&mut explorer, KeyCode::Char('p'));
+    assert!(
+        explorer.take_protein_request().is_some(),
+        "a failed lookup can be tried again"
+    );
+}
+
+#[test]
+fn the_protein_screen_opens_from_the_records_and_returns_there() {
+    let mut explorer = explorer();
+    select_abl1_variant(&mut explorer, Some("T315I"));
+    press(&mut explorer, KeyCode::Enter);
+    assert_eq!(explorer.screen, Screen::Details);
+    press(&mut explorer, KeyCode::Char('p'));
+    assert_eq!(explorer.screen, Screen::Protein);
+    let info = abl1_protein(&explorer);
+    explorer.put_protein("CHEMBL1862", info);
+
+    // The sequence is long, so it scrolls, and stops at its end.
+    let first = screen(&mut explorer, 80, 24);
+    press(&mut explorer, KeyCode::PageDown);
+    let scrolled = screen(&mut explorer, 80, 24);
+    assert_ne!(first, scrolled, "PageDown moves down the sequence");
+    press(&mut explorer, KeyCode::End);
+    let last = screen(&mut explorer, 80, 24);
+    press(&mut explorer, KeyCode::End);
+    assert_eq!(last, screen(&mut explorer, 80, 24), "the end is the end");
+    assert!(last.contains("doi:10.1093/nar/gkae1010"), "{last}");
+
+    press(&mut explorer, KeyCode::Esc);
+    assert_eq!(explorer.screen, Screen::Details, "back to where it opened");
+}
+
+#[test]
+fn the_protein_screen_fits_every_window_size() {
+    let mut explorer = explorer();
+    select_abl1_variant(&mut explorer, Some("T315I"));
+    press(&mut explorer, KeyCode::Char('p'));
+    let info = abl1_protein(&explorer);
+    explorer.put_protein("CHEMBL1862", info);
+    for (width, height) in [
+        (MIN_WIDTH, MIN_HEIGHT),
+        (80, 24),
+        (120, 30),
+        (300, 90),
+        (1, 1),
+        (10, 3),
+    ] {
+        screen(&mut explorer, width, height);
+    }
+    let narrow = screen(&mut explorer, MIN_WIDTH, MIN_HEIGHT);
+    assert!(narrow.contains("ABL1"), "{narrow}");
+}
+
+#[test]
 fn warnings_about_the_data_are_shown_at_every_size() {
     let mut loaded = loaded();
     loaded.warnings = (1..=6)
@@ -559,4 +909,12 @@ fn print_screens() {
     println!("{}", screen(&mut explorer, 80, 24));
     press(&mut explorer, KeyCode::Char('?'));
     println!("{}", screen(&mut explorer, 80, 24));
+    press(&mut explorer, KeyCode::Esc);
+    press(&mut explorer, KeyCode::Esc);
+    select_abl1_variant(&mut explorer, Some("T315I"));
+    press(&mut explorer, KeyCode::Char('p'));
+    println!("{}", screen(&mut explorer, 100, 20));
+    let info = abl1_protein(&explorer);
+    explorer.put_protein("CHEMBL1862", info);
+    println!("{}", screen(&mut explorer, 100, 34));
 }

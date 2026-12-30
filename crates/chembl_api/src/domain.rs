@@ -80,6 +80,29 @@ impl TargetRef {
     }
 }
 
+/// One protein making up a target, as ChEMBL's `target_components` lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct TargetProtein {
+    /// UniProt accession, e.g. `P00519`.
+    pub accession: String,
+    /// ChEMBL's own description, usually the protein name.
+    pub description: Option<String>,
+    /// How it relates to the target, e.g. `SINGLE PROTEIN`, `FUSION PROTEIN`.
+    pub relationship: Option<String>,
+}
+
+/// A target with the proteins behind it.
+///
+/// A cell line or an organism has no protein components, which is reported as
+/// an empty list rather than guessed at.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TargetDetail {
+    pub target: TargetRef,
+    /// `SINGLE PROTEIN`, `CELL-LINE`, `CHIMERIC PROTEIN`, ...
+    pub target_type: Option<String>,
+    pub proteins: Vec<TargetProtein>,
+}
+
 /// ChEMBL assay type. Measurements from different assay types are not
 /// comparable and should not be pooled.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -215,6 +238,10 @@ pub struct ActivityRecord {
     pub assay_type: AssayType,
     /// Mutant form used in the assay, e.g. `T315I`.
     pub assay_variant_mutation: Option<String>,
+    /// UniProt accession the mutation is numbered against, when ChEMBL
+    /// records one. `None` next to a mutation means ChEMBL does not say which
+    /// protein was mutated.
+    pub assay_variant_accession: Option<String>,
     pub target: TargetRef,
     /// `Ki`, `Kd`, `IC50`, `EC50`, ... never merged with one another.
     pub standard_type: String,

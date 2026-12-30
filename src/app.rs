@@ -8,10 +8,12 @@ use thiserror::Error;
 
 use crate::analysis::{Analysis, Filters, analyse};
 use crate::cache::{Cache, CacheError, FetchStamp};
+use crate::protein::{Mutations, place};
+use crate::uniprot::{ProteinEntry, UniprotClient, UniprotError};
 use crate::util::now_unix;
 use chembl_api::{
     ActivityFetch, ActivityQuery, ActivityRecord, ApiError, ChemblClient, Compound, SkipReason,
-    looks_like_chembl_id, normalise_chembl_id,
+    TargetDetail, TargetRef, looks_like_chembl_id, normalise_chembl_id,
 };
 
 #[derive(Debug, Error)]
@@ -35,6 +37,15 @@ pub enum AppError {
 
     #[error("could not write JSON output: {0}")]
     Json(#[from] serde_json::Error),
+
+    #[error(transparent)]
+    Uniprot(#[from] UniprotError),
+
+    #[error("ChEMBL has no target {0}")]
+    TargetNotFound(String),
+
+    #[error("offline: the protein for {0} is not in the cache; run once online first")]
+    OfflineNoProtein(String),
 }
 
 /// Where the numbers in a report came from.
@@ -139,6 +150,269 @@ impl Loaded {
             warnings: self.warnings,
         }
     }
+}
+
+/// One protein of a target, with the mutations ChEMBL recorded against it.
+#[derive(Debug, Clone)]
+pub struct TargetProteinInfo {
+    /// Sequence and description, from UniProt.
+    pub entry: ProteinEntry,
+    /// How ChEMBL describes this component of the target.
+    pub chembl_description: Option<String>,
+    /// `SINGLE PROTEIN`, `FUSION PROTEIN`, ...
+    pub relationship: Option<String>,
+    /// Mutations seen in these records, checked against `entry.sequence`.
+    pub mutations: Mutations,
+}
+
+/// The proteins behind one target, ready to show.
+#[derive(Debug, Clone)]
+pub struct ProteinInfo {
+    pub target: TargetRef,
+    /// ChEMBL's target type, e.g. `SINGLE PROTEIN` or `CELL-LINE`.
+    pub target_type: Option<String>,
+    pub proteins: Vec<TargetProteinInfo>,
+    /// Accessions ChEMBL names for this target that UniProt did not return.
+    pub unknown_accessions: Vec<String>,
+    /// Mutations that could not be tied to one of the proteins above,
+    /// because ChEMBL records no accession for them and the target has
+    /// several proteins.
+    pub unattributed: Vec<String>,
+    pub source: DataSource,
+    /// When the protein data was fetched (Unix seconds).
+    pub fetched_at: i64,
+}
+
+impl ProteinInfo {
+    /// The UniProt release these sequences came from, when they agree.
+    pub fn uniprot_release(&self) -> Option<&str> {
+        let mut releases = self
+            .proteins
+            .iter()
+            .filter_map(|protein| protein.entry.release.as_deref());
+        let first = releases.next()?;
+        releases.all(|other| other == first).then_some(first)
+    }
+}
+
+/// Fetches protein sequences and descriptions, on demand.
+///
+/// Held apart from [`load_compound`] because the user asks for a protein long
+/// after the records have loaded, and only for the targets they look at: one
+/// ChEMBL request and one UniProt request per target, never a sweep of every
+/// target a compound touches.
+pub struct ProteinFetcher {
+    client: Option<ChemblClient>,
+    uniprot: Option<UniprotClient>,
+    cache: Option<Cache>,
+    /// Cached protein data older than this is refetched.
+    pub max_age: Duration,
+}
+
+impl ProteinFetcher {
+    pub fn new(
+        client: Option<ChemblClient>,
+        uniprot: Option<UniprotClient>,
+        cache: Option<Cache>,
+        max_age: Duration,
+    ) -> Self {
+        Self {
+            client,
+            uniprot,
+            cache,
+            max_age,
+        }
+    }
+
+    /// Everything known about the proteins behind `target_chembl_id`.
+    ///
+    /// `variants` are the `(mutation, accession)` pairs ChEMBL recorded for
+    /// this target among the loaded records; both come straight from the
+    /// activity rows.
+    pub fn load(
+        &mut self,
+        target_chembl_id: &str,
+        variants: &[(String, Option<String>)],
+    ) -> Result<ProteinInfo, AppError> {
+        let id = normalise_chembl_id(target_chembl_id)?;
+        let (detail, detail_cached) = self.target_detail(&id)?;
+
+        // Everything from the cache is reported as cached, with the age of
+        // its oldest piece; one fresh request makes the answer a live one.
+        let mut cached_at: Option<i64> = detail_cached;
+        let mut all_cached = detail_cached.is_some();
+        let mut entries: Vec<ProteinEntry> = Vec::new();
+        let mut unknown_accessions: Vec<String> = Vec::new();
+        for protein in &detail.proteins {
+            match self.protein_entry(&protein.accession)? {
+                Some((entry, entry_cached)) => {
+                    all_cached &= entry_cached.is_some();
+                    if let Some(when) = entry_cached {
+                        cached_at = Some(cached_at.map_or(when, |oldest| oldest.min(when)));
+                    }
+                    entries.push(entry);
+                }
+                None => unknown_accessions.push(protein.accession.clone()),
+            }
+        }
+
+        // A mutation with no accession belongs to the only protein there is;
+        // with several, saying which would be a guess.
+        let single = match detail.proteins.as_slice() {
+            [only] => Some(only.accession.clone()),
+            _ => None,
+        };
+        let mut unattributed: Vec<String> = Vec::new();
+        let mut by_accession: Vec<(String, Vec<String>)> = Vec::new();
+        for (mutation, accession) in variants {
+            match accession.clone().or_else(|| single.clone()) {
+                Some(accession) => match by_accession.iter_mut().find(|(a, _)| *a == accession) {
+                    Some((_, mutations)) => {
+                        if !mutations.contains(mutation) {
+                            mutations.push(mutation.clone());
+                        }
+                    }
+                    None => by_accession.push((accession, vec![mutation.clone()])),
+                },
+                None => {
+                    if !unattributed.contains(mutation) {
+                        unattributed.push(mutation.clone());
+                    }
+                }
+            }
+        }
+        // A mutation attributed to a protein this target does not list is not
+        // silently dropped.
+        for (accession, mutations) in &by_accession {
+            if !detail.proteins.iter().any(|p| p.accession == *accession) {
+                for mutation in mutations {
+                    let note = format!("{mutation} (recorded against {accession})");
+                    if !unattributed.contains(&note) {
+                        unattributed.push(note);
+                    }
+                }
+            }
+        }
+
+        let proteins = detail
+            .proteins
+            .iter()
+            .filter_map(|protein| {
+                let entry = entries
+                    .iter()
+                    .find(|entry| entry.accession == protein.accession)?;
+                let mutations = by_accession
+                    .iter()
+                    .find(|(accession, _)| *accession == protein.accession)
+                    .map(|(_, mutations)| place(mutations, &entry.sequence))
+                    .unwrap_or_default();
+                Some(TargetProteinInfo {
+                    entry: entry.clone(),
+                    chembl_description: protein.description.clone(),
+                    relationship: protein.relationship.clone(),
+                    mutations,
+                })
+            })
+            .collect();
+
+        let (source, fetched_at) = match cached_at.filter(|_| all_cached) {
+            Some(when) => (DataSource::Cache, when),
+            None => (DataSource::Network, now_unix()),
+        };
+
+        Ok(ProteinInfo {
+            target: detail.target,
+            target_type: detail.target_type,
+            proteins,
+            unknown_accessions,
+            unattributed,
+            source,
+            fetched_at,
+        })
+    }
+
+    /// The target and its accessions; `Some(when)` means it came from the
+    /// cache, fetched then.
+    fn target_detail(&mut self, id: &str) -> Result<(TargetDetail, Option<i64>), AppError> {
+        if let Some(cache) = self.cache.as_ref()
+            && let Some((detail, fetched_at)) = cache.get_target_detail(id)?
+            && (self.client.is_none() || now_unix() - fetched_at <= self.max_age.as_secs() as i64)
+        {
+            return Ok((detail, Some(fetched_at)));
+        }
+        let Some(client) = self.client.as_mut() else {
+            return Err(AppError::OfflineNoProtein(id.to_string()));
+        };
+        let detail = client
+            .target_detail(id)?
+            .ok_or_else(|| AppError::TargetNotFound(id.to_string()))?;
+        if let Some(cache) = self.cache.as_mut() {
+            cache.put_target_detail(&detail)?;
+        }
+        Ok((detail, None))
+    }
+
+    /// One protein; `Some(when)` means it came from the cache, fetched then.
+    /// The outer `None` means UniProt has no entry for that accession.
+    fn protein_entry(
+        &mut self,
+        accession: &str,
+    ) -> Result<Option<(ProteinEntry, Option<i64>)>, AppError> {
+        if let Some(cache) = self.cache.as_ref()
+            && let Some((entry, fetched_at)) = cache.get_protein(accession)?
+            && (self.uniprot.is_none() || now_unix() - fetched_at <= self.max_age.as_secs() as i64)
+        {
+            return Ok(Some((entry, Some(fetched_at))));
+        }
+        let Some(uniprot) = self.uniprot.as_mut() else {
+            return Err(AppError::OfflineNoProtein(accession.to_string()));
+        };
+        let entries = uniprot.proteins(&[accession.to_string()])?;
+        let Some(entry) = entries
+            .into_iter()
+            .find(|entry| entry.accession == accession)
+        else {
+            return Ok(None);
+        };
+        if let Some(cache) = self.cache.as_ref() {
+            cache.put_protein(&entry)?;
+        }
+        Ok(Some((entry, None)))
+    }
+}
+
+/// The `(mutation, accession)` pairs ChEMBL recorded for one target.
+pub fn variants_for_target<'a>(
+    records: impl IntoIterator<Item = &'a ActivityRecord>,
+    target_chembl_id: &str,
+) -> Vec<(String, Option<String>)> {
+    let mut variants: Vec<(String, Option<String>)> = Vec::new();
+    for record in records {
+        if record.target.chembl_id != target_chembl_id {
+            continue;
+        }
+        let Some(mutation) = record
+            .assay_variant_mutation
+            .as_deref()
+            .map(str::trim)
+            .filter(|mutation| !mutation.is_empty())
+        else {
+            continue;
+        };
+        let entry = (
+            mutation.to_string(),
+            record
+                .assay_variant_accession
+                .as_deref()
+                .map(str::trim)
+                .filter(|accession| !accession.is_empty())
+                .map(str::to_string),
+        );
+        if !variants.contains(&entry) {
+            variants.push(entry);
+        }
+    }
+    variants
 }
 
 /// How the run should treat the cache and the network.
@@ -604,6 +878,7 @@ mod tests {
             assay_chembl_id: None,
             assay_type: AssayType::Binding,
             assay_variant_mutation: None,
+            assay_variant_accession: None,
             target: TargetRef {
                 chembl_id: "CHEMBL1862".to_string(),
                 pref_name: Some("ABL1".to_string()),

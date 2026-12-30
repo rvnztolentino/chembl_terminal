@@ -6,13 +6,16 @@ use std::time::Duration;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style, Stylize};
-use ratatui::text::{Line, Text};
+use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table};
 
 use super::state::{DetailRow, Explorer, FilterItem, Screen};
 use crate::analysis::{ActivityGroup, CensoredPolicy};
+use crate::app::TargetProteinInfo;
+use crate::protein::{Substitution, short_description, split_variant};
 use crate::ui::target_label;
 use crate::ui::text::flags;
+use crate::uniprot;
 use crate::util::{canonical_activity_type, format_age, format_value, now_unix, truncate};
 use crate::{
     CITATION_DATABASE, CITATION_PRIMARY, CITATION_WEB_SERVICES, LICENSE_NAME, LICENSE_URL,
@@ -28,6 +31,14 @@ const WIDE: u16 = 136;
 
 const WARNING: Style = Style::new().fg(Color::Yellow);
 const SELECTED: Style = Style::new().reversed();
+
+/// How much of UniProt's description the protein screen shows by default.
+const DESCRIPTION_CHARS: usize = 300;
+
+/// A residue the selected row's own mutant replaces.
+const SITE_HERE: Style = Style::new().reversed().bold();
+/// A residue some other mutant in these records replaces.
+const SITE_OTHER: Style = Style::new().bold().underlined();
 
 pub fn draw_loading(frame: &mut Frame, query: &str, message: &str, elapsed: Duration) {
     let lines = vec![
@@ -60,6 +71,7 @@ pub fn draw(frame: &mut Frame, explorer: &mut Explorer) {
     }
 
     match explorer.base_screen() {
+        Screen::Protein => draw_protein(frame, area, explorer),
         Screen::Details => draw_details(frame, area, explorer),
         base => {
             draw_results(frame, area, explorer);
@@ -101,6 +113,7 @@ fn draw_results(frame: &mut Frame, area: Rect, explorer: &mut Explorer) {
                 "↑↓ move",
                 "Enter details",
                 "/ search",
+                "p protein",
                 "f filters",
                 "s sort",
                 "r reset",
@@ -496,7 +509,10 @@ fn draw_details(frame: &mut Frame, area: Rect, explorer: &mut Explorer) {
             .collect()
     });
 
-    let footer = key_lines(&["↑↓ move", "Esc back", "? help", "q quit"], width);
+    let footer = key_lines(
+        &["↑↓ move", "p protein", "Esc back", "? help", "q quit"],
+        width,
+    );
     let [header_area, table_area, note_area, footer_area] = Layout::vertical([
         Constraint::Length(header.len() as u16),
         Constraint::Min(4),
@@ -639,6 +655,345 @@ fn record_note(row: &DetailRow<'_>) -> String {
     parts.join(" · ")
 }
 
+// ---------------------------------------------------------------- protein
+
+fn draw_protein(frame: &mut Frame, area: Rect, explorer: &mut Explorer) {
+    let footer = key_lines(
+        &["↑↓ scroll", "m description", "Esc back", "? help", "q quit"],
+        usize::from(area.width),
+    );
+    let [body_area, footer_area] =
+        Layout::vertical([Constraint::Min(3), Constraint::Length(footer.len() as u16)]).areas(area);
+
+    let lines = protein_lines(explorer, usize::from(body_area.width));
+    let page = usize::from(body_area.height).max(1);
+    explorer.page = page;
+    explorer.protein_scroll = explorer
+        .protein_scroll
+        .min(lines.len().saturating_sub(page));
+    let shown: Vec<Line> = lines
+        .into_iter()
+        .skip(explorer.protein_scroll)
+        .take(page)
+        .collect();
+    frame.render_widget(Paragraph::new(shown), body_area);
+    frame.render_widget(Paragraph::new(footer), footer_area);
+}
+
+/// The whole protein screen as lines, so scrolling can stop at the end.
+fn protein_lines(explorer: &Explorer, width: usize) -> Vec<Line<'static>> {
+    let wrapped = |text: &str| -> Vec<Line<'static>> {
+        wrap_text(text, width).into_iter().map(Line::from).collect()
+    };
+    let target = explorer
+        .protein_target
+        .clone()
+        .unwrap_or_else(|| "this target".to_string());
+
+    if explorer.protein_loading {
+        return wrapped(&format!(
+            "Looking up the protein for {target} in ChEMBL, then its sequence in UniProt…"
+        ));
+    }
+    if let Some(error) = &explorer.protein_error {
+        let mut lines = vec![Line::from(format!("The protein for {target} is not shown.")).bold()];
+        lines.extend(wrapped(error).into_iter().map(|line| line.style(WARNING)));
+        return lines;
+    }
+    let Some(info) = explorer.protein_info() else {
+        return wrapped("No protein has been looked up yet. Press Esc, then p on a row.");
+    };
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut parts = vec![
+        info.target.display_name().to_string(),
+        info.target.chembl_id.clone(),
+        info.target.organism_label().to_string(),
+    ];
+    if let Some(kind) = &info.target_type {
+        parts.push(kind.clone());
+    }
+    lines.extend(
+        wrap_parts(&parts, " · ", width)
+            .into_iter()
+            .map(|line| Line::from(line).bold()),
+    );
+    lines.push(
+        Line::from(format!(
+            "Protein data: {} · fetched {}",
+            info.source.label(),
+            format_age((now_unix() - info.fetched_at).max(0))
+        ))
+        .dim(),
+    );
+
+    if info.proteins.is_empty() {
+        lines.push(Line::from(""));
+        lines.extend(
+            wrapped(&format!(
+                "ChEMBL records no protein for this target, so there is no sequence to show.                  Target type: {}.",
+                info.target_type.as_deref().unwrap_or("not reported")
+            ))
+            .into_iter()
+            .map(|line| line.style(WARNING)),
+        );
+    }
+
+    let selected = explorer.selected_variant().map(str::to_string);
+    for protein in &info.proteins {
+        lines.push(Line::from(""));
+        lines.extend(protein_block(
+            protein,
+            selected.as_deref(),
+            explorer.whole_description,
+            width,
+        ));
+    }
+
+    for accession in &info.unknown_accessions {
+        lines.push(Line::from(""));
+        lines.extend(
+            wrapped(&format!(
+                "UniProt returned no entry for {accession}, which ChEMBL names for this target,                  so its sequence is not shown."
+            ))
+            .into_iter()
+            .map(|line| line.style(WARNING)),
+        );
+    }
+    if !info.unattributed.is_empty() {
+        lines.push(Line::from(""));
+        lines.extend(
+            wrapped(&format!(
+                "Not placed on any sequence above, because ChEMBL does not say which protein                  was mutated: {}.",
+                info.unattributed.join(", ")
+            ))
+            .into_iter()
+            .map(|line| line.style(WARNING)),
+        );
+    }
+
+    if info.proteins.is_empty() {
+        // Nothing here came from UniProt, so nothing is credited to it.
+        return lines;
+    }
+    lines.push(Line::from(""));
+    lines.extend(
+        wrapped(&format!(
+            "Sequence and description from UniProt{}, {}, {}. Cite: {}",
+            info.uniprot_release()
+                .map(|release| format!(" release {release}"))
+                .unwrap_or_default(),
+            uniprot::LICENSE_NAME,
+            uniprot::LICENSE_URL,
+            uniprot::CITATION
+        ))
+        .into_iter()
+        .map(|line| line.dim()),
+    );
+    lines
+}
+
+/// One protein: what it is, what it does, and its marked-up sequence.
+fn protein_block(
+    protein: &TargetProteinInfo,
+    selected_variant: Option<&str>,
+    whole_description: bool,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let entry = &protein.entry;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+
+    let mut heading = vec![entry.short_label().to_string()];
+    if entry.display_name() != entry.short_label() {
+        heading.push(entry.display_name().to_string());
+    }
+    lines.extend(
+        wrap_parts(&heading, " · ", width)
+            .into_iter()
+            .map(|line| Line::from(line).bold()),
+    );
+
+    let mut facts = vec![
+        format!("UniProt {}", entry.accession),
+        if entry.reviewed {
+            "reviewed (Swiss-Prot)".to_string()
+        } else {
+            "unreviewed (TrEMBL), so its description is predicted".to_string()
+        },
+        format!("{} residues", entry.length()),
+    ];
+    if let Some(organism) = &entry.organism {
+        facts.push(organism.clone());
+    }
+    if let Some(relationship) = &protein.relationship {
+        facts.push(relationship.clone());
+    }
+    lines.extend(wrap_parts(&facts, " · ", width).into_iter().map(Line::from));
+
+    match &entry.function {
+        Some(function) => {
+            // UniProt's description runs to paragraphs; the opening sentences
+            // are what a results screen can carry, and `m` shows the rest.
+            let (text, shortened) = if whole_description {
+                (crate::protein::strip_citations(function), false)
+            } else {
+                short_description(function, DESCRIPTION_CHARS)
+            };
+            lines.extend(
+                wrap_text(&format!("What it does: {text}"), width)
+                    .into_iter()
+                    .map(Line::from),
+            );
+            if shortened {
+                lines.push(
+                    Line::from("Press m for UniProt's full description of this protein.").dim(),
+                );
+            }
+        }
+        None => lines.push(Line::from(format!(
+            "UniProt gives no description of what {} does.",
+            entry.short_label()
+        ))),
+    }
+
+    // Which residues are marked, and which of them are this row's own.
+    let here: Vec<Substitution> = selected_variant
+        .map(|variant| {
+            split_variant(variant)
+                .iter()
+                .filter_map(|part| Substitution::parse(part))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mine: Vec<usize> = protein
+        .mutations
+        .placed
+        .iter()
+        .filter(|site| here.contains(site))
+        .map(|site| site.position)
+        .collect();
+
+    lines.push(Line::from(""));
+    if protein.mutations.is_empty() {
+        lines.push(Line::from(
+            "No mutant of this protein appears in these records.",
+        ));
+    } else {
+        if !protein.mutations.placed.is_empty() {
+            let marked: Vec<String> = protein
+                .mutations
+                .placed
+                .iter()
+                .map(|site| format!("{} ({})", site.label, site.position))
+                .collect();
+            lines.extend(
+                wrap_text(
+                    &format!(
+                        "Mutated residues marked below ({}): {}",
+                        protein.mutations.placed.len(),
+                        marked.join(" · ")
+                    ),
+                    width,
+                )
+                .into_iter()
+                .map(Line::from),
+            );
+        }
+        for unplaced in &protein.mutations.unplaced {
+            lines.extend(
+                wrap_text(&format!("Not marked — {}", unplaced.describe()), width)
+                    .into_iter()
+                    .map(|line| Line::from(line).style(WARNING)),
+            );
+        }
+    }
+
+    if !here.is_empty() {
+        for site in &here {
+            let text = if mine.contains(&site.position) {
+                format!("This row's mutant — {}", site.describe())
+            } else {
+                format!(
+                    "This row's mutant — {}, which is not marked on this sequence",
+                    site.describe()
+                )
+            };
+            lines.extend(
+                wrap_text(&text, width)
+                    .into_iter()
+                    .map(|line| Line::from(line).bold()),
+            );
+        }
+    }
+
+    if entry.sequence.is_empty() {
+        lines.push(Line::from("UniProt returned no sequence for this entry.").style(WARNING));
+        return lines;
+    }
+
+    lines.push(Line::from(""));
+    // The sequence is UniProt's reference, not the mutant's own: what is
+    // marked is the residue each mutant replaces.
+    let legend = if mine.is_empty() {
+        concat!(
+            "UniProt's sequence, not a mutant's own. Residues replaced by the mutants ",
+            "in these records are bold and underlined:"
+        )
+    } else {
+        concat!(
+            "UniProt's sequence, not the mutant's own. The residue this row's mutant ",
+            "replaces is highlighted; those the other mutants replace are bold and ",
+            "underlined:"
+        )
+    };
+    lines.extend(wrap_text(legend, width).into_iter().map(Line::from));
+    lines.extend(sequence_lines(
+        &protein.mutations.positions(),
+        &mine,
+        entry,
+        width,
+    ));
+    lines
+}
+
+/// The sequence in numbered rows, blocks of ten, with the mutated residues
+/// styled. Positions are 1-based, as UniProt and ChEMBL both number them.
+fn sequence_lines(
+    marked: &[usize],
+    here: &[usize],
+    entry: &crate::uniprot::ProteinEntry,
+    width: usize,
+) -> Vec<Line<'static>> {
+    const BLOCK: usize = 10;
+    let gutter = entry.length().to_string().chars().count().max(4);
+    // Each block costs ten residues and the space before it.
+    let blocks = width.saturating_sub(gutter + 1) / (BLOCK + 1);
+    let per_line = blocks.max(1) * BLOCK;
+
+    let residues: Vec<char> = entry.sequence.chars().collect();
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for (row, chunk) in residues.chunks(per_line).enumerate() {
+        let start = row * per_line;
+        let mut spans = vec![Span::from(format!("{:>gutter$}", start + 1))];
+        for (index, residue) in chunk.iter().enumerate() {
+            let position = start + index + 1;
+            if index % BLOCK == 0 {
+                spans.push(Span::from(" "));
+            }
+            let span = Span::from(residue.to_string());
+            spans.push(if here.contains(&position) {
+                span.style(SITE_HERE)
+            } else if marked.contains(&position) {
+                span.style(SITE_OTHER)
+            } else {
+                span
+            });
+        }
+        lines.push(Line::from(spans));
+    }
+    lines
+}
+
 // ---------------------------------------------------------------- filters
 
 fn draw_filters(frame: &mut Frame, area: Rect, explorer: &mut Explorer) {
@@ -732,6 +1087,8 @@ const HELP: &[&str] = &[
     "PgUp PgDn         move a page",
     "g G or Home End   first or last row",
     "Enter             records behind the selected row",
+    "p                 the protein behind the selected row, with its mutations marked",
+    "m                 on the protein screen, UniProt's short or full description",
     "Esc               go back, or clear the search",
     "/                 search by target name, mutant or ChEMBL ID",
     "f                 filters",
@@ -748,6 +1105,16 @@ const HELP: &[&str] = &[
     "MEDIAN summarises N separate exact values. It is not itself a measurement.",
     "IQR is the middle half of those values, and RANGE is the lowest to the highest.",
     "Assay types: B binding, F functional, A ADMET, T toxicity, P physicochemical, U unassigned.",
+    "",
+    "# The protein screen",
+    "Press p on a row to see the protein ChEMBL names for that target.",
+    "It shows UniProt's description, the sequence, and where the mutations sit on it.",
+    "The sequence is UniProt's reference one, not the mutant's: what is marked is the residue",
+    "each mutant replaces.",
+    "A mutation is marked only where the sequence holds the residue ChEMBL names; any that",
+    "does not agree is listed instead, since the paper may number a different isoform.",
+    "The sequence and description come from UniProt (CC BY 4.0), not from ChEMBL.",
+    "The description is UniProt's own, shortened to its first sentences; m shows all of it.",
     "",
     "# Flags",
     ">n   records giving only a bound, such as > 10000 (never averaged)",

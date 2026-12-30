@@ -35,8 +35,8 @@ fn main() -> Result<(), ApiError> {
 }
 ```
 
-Also available: `status`, `molecule_by_id`, `molecules_by_name` and
-`target_by_id`.
+Also available: `status`, `molecule_by_id`, `molecules_by_name`, `target_by_id`
+and `target_detail`, which returns a target's UniProt accessions.
 
 ## Notes
 
@@ -44,6 +44,9 @@ Also available: `status`, `molecule_by_id`, `molecules_by_name` and
   arithmetic.
 - Never pool Ki, Kd, IC50 and EC50, or different units and assay types.
 - Measurement types are case-sensitive: `Ki` works, `KI` returns nothing.
+- `assay_variant_mutation` names the mutant form used, such as `T315I`, and
+  `assay_variant_accession` the protein it is numbered against. A mutant is a
+  different target: do not pool it with the wild type.
 - `fetched.truncated` is true when `max_records` cut the results short.
 - Requests run one at a time, at least 350 ms apart, with retries on 429 and
   5xx. Large compounds can take over a minute.

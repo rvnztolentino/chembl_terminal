@@ -125,7 +125,7 @@ pub struct GroupKey {
 
 /// What ChEMBL writes when an assay used a mutant but the source did not say
 /// which. Such records may not all be the same mutant.
-const UNSPECIFIED_VARIANT: &str = "UNDEFINED MUTATION";
+pub const UNSPECIFIED_VARIANT: &str = "UNDEFINED MUTATION";
 
 impl GroupKey {
     /// Short name of the mutant form; `mutant?` when ChEMBL cannot name it.
@@ -606,6 +606,7 @@ mod tests {
             assay_chembl_id: Some("CHEMBL1".to_string()),
             assay_type: AssayType::from_code(assay),
             assay_variant_mutation: None,
+            assay_variant_accession: None,
             target: TargetRef {
                 chembl_id: target.to_string(),
                 pref_name: Some(target.to_string()),
@@ -640,6 +641,7 @@ mod tests {
     fn mutant_forms_are_never_pooled() {
         let mutant = |id, variant: &str, value| ActivityRecord {
             assay_variant_mutation: Some(variant.to_string()),
+            assay_variant_accession: Some("P00519".to_string()),
             ..record(id, "CHEMBL1862", "B", "Kd", "=", Some(value))
         };
         let records = vec![

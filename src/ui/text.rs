@@ -412,6 +412,7 @@ mod tests {
             assay_chembl_id: None,
             assay_type: AssayType::Binding,
             assay_variant_mutation: None,
+            assay_variant_accession: None,
             target: TargetRef {
                 chembl_id: "CHEMBL1862".to_string(),
                 pref_name: Some("Tyrosine-protein kinase ABL1".to_string()),

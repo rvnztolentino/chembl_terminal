@@ -7,7 +7,10 @@
 //!   so it cannot depend on [`ui`] or know ratatui exists.
 //! * [`analysis`] — filtering, grouping and summarising, all pure.
 //! * [`cache`] — the SQLite copy that makes a second run work offline.
-//! * [`app`] — ties the three together into a [`app::Report`].
+//! * [`uniprot`] — a second, equally polite client, for the protein sequence
+//!   and description ChEMBL does not serve.
+//! * [`protein`] — placing ChEMBL's mutation strings onto that sequence.
+//! * [`app`] — ties these together into a [`app::Report`].
 //! * [`ui`] — rendering only; consumes the plain types above.
 //!
 //! # Scientific rules this crate enforces
@@ -22,7 +25,9 @@
 pub mod analysis;
 pub mod app;
 pub mod cache;
+pub mod protein;
 pub mod ui;
+pub mod uniprot;
 pub mod util;
 
 /// How this program identifies itself to ChEMBL.

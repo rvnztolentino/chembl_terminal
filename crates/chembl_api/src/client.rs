@@ -11,7 +11,7 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::domain::{ActivityRecord, Compound, TargetRef};
+use crate::domain::{ActivityRecord, Compound, TargetDetail, TargetRef};
 use crate::error::ApiError;
 use crate::raw::{
     RawActivity, RawActivityList, RawMolecule, RawMoleculeList, RawStatus, RawTarget, SkipReason,
@@ -296,6 +296,18 @@ impl ChemblClient {
             pref_name: raw.pref_name,
             organism: raw.organism.filter(|o| !o.trim().is_empty()),
         }))
+    }
+
+    /// Fetch one target with the proteins behind it.
+    ///
+    /// Unlike [`Self::target_by_id`] this asks for the whole target record,
+    /// since the UniProt accessions live in its `target_components`.
+    pub fn target_detail(&mut self, chembl_id: &str) -> Result<Option<TargetDetail>, ApiError> {
+        let id = normalise_chembl_id(chembl_id)?;
+        let url = format!("{}/target/{}.json", self.config.base_url, id);
+        Ok(self
+            .get_json_opt::<RawTarget>(&url)?
+            .map(RawTarget::into_detail))
     }
 
     /// Page through every activity for a molecule, in `activity_id` order so

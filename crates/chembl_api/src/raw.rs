@@ -10,7 +10,10 @@
 use serde::de::{self, Unexpected};
 use serde::{Deserialize, Deserializer};
 
-use crate::domain::{ActivityRecord, AssayType, Compound, CompoundProperties, Relation, TargetRef};
+use crate::domain::{
+    ActivityRecord, AssayType, Compound, CompoundProperties, Relation, TargetDetail, TargetProtein,
+    TargetRef,
+};
 
 /// `page_meta` block attached to every list response.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -164,6 +167,55 @@ pub struct RawTarget {
     pub organism: Option<String>,
     #[serde(default)]
     pub target_type: Option<String>,
+    /// Absent when the request narrowed the fields with `only=`.
+    #[serde(default)]
+    pub target_components: Vec<RawTargetComponent>,
+}
+
+/// One entry of a target's `target_components`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RawTargetComponent {
+    #[serde(default)]
+    pub accession: Option<String>,
+    #[serde(default)]
+    pub component_description: Option<String>,
+    #[serde(default)]
+    pub component_type: Option<String>,
+    #[serde(default)]
+    pub relationship: Option<String>,
+}
+
+impl RawTarget {
+    pub fn into_detail(self) -> TargetDetail {
+        let proteins = self
+            .target_components
+            .into_iter()
+            .filter_map(|component| {
+                let accession = component.accession?;
+                if accession.trim().is_empty() {
+                    return None;
+                }
+                Some(TargetProtein {
+                    accession,
+                    description: component
+                        .component_description
+                        .filter(|text| !text.trim().is_empty()),
+                    relationship: component
+                        .relationship
+                        .filter(|text| !text.trim().is_empty()),
+                })
+            })
+            .collect();
+        TargetDetail {
+            target: TargetRef {
+                chembl_id: self.target_chembl_id,
+                pref_name: self.pref_name,
+                organism: self.organism.filter(|o| !o.trim().is_empty()),
+            },
+            target_type: self.target_type.filter(|t| !t.trim().is_empty()),
+            proteins,
+        }
+    }
 }
 
 /// Why a raw activity row could not become an [`ActivityRecord`].
@@ -249,6 +301,7 @@ impl RawActivity {
                 .map(AssayType::from_code)
                 .unwrap_or(AssayType::Unassigned),
             assay_variant_mutation: self.assay_variant_mutation,
+            assay_variant_accession: self.assay_variant_accession,
             target: TargetRef {
                 chembl_id: target_chembl_id,
                 pref_name: self.target_pref_name,
