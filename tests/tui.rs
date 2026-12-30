@@ -62,7 +62,9 @@ fn select_abl1_ic50(explorer: &mut Explorer) {
         .iter()
         .position(|&i| {
             let key = &explorer.analysis.groups[i].key;
-            key.target.chembl_id == "CHEMBL1862" && key.standard_type == "IC50"
+            key.target.chembl_id == "CHEMBL1862"
+                && key.standard_type == "IC50"
+                && key.variant.is_none()
         })
         .expect("ABL1 IC50 row");
     explorer.table.select(Some(at));
@@ -157,6 +159,35 @@ fn numbers_are_never_cut_short_to_fit() {
             }
         }
     }
+}
+
+#[test]
+fn mutant_rows_can_be_told_apart_at_every_width() {
+    let mut explorer = explorer();
+    type_keys(&mut explorer, "/CHEMBL1862");
+    press(&mut explorer, KeyCode::Enter);
+    let names = ["T315I", "E255K", "H396P", "M351T", "Q252H", "Y253F"];
+    for width in [MIN_WIDTH, 80, 160] {
+        let text = screen(&mut explorer, width, 40);
+        for name in names {
+            assert!(
+                text.contains(&format!("({name})")),
+                "{name} missing at {width} columns:\n{text}"
+            );
+        }
+    }
+
+    type_keys(&mut explorer, "/");
+    press(&mut explorer, KeyCode::Esc);
+    let at = explorer
+        .rows
+        .iter()
+        .position(|&i| explorer.analysis.groups[i].key.is_unspecified_mutant())
+        .expect("a mutant ChEMBL does not name");
+    explorer.table.select(Some(at));
+    let text = screen(&mut explorer, 100, 30);
+    assert!(text.contains("(mutant?)"), "{text}");
+    assert!(text.contains("does not say which mutant"), "{text}");
 }
 
 #[test]
@@ -389,15 +420,31 @@ fn details_mark_exactly_the_records_that_are_in_the_median() {
     select_abl1_ic50(&mut explorer);
     press(&mut explorer, KeyCode::Enter);
     assert_eq!(explorer.screen, Screen::Details);
-    press(&mut explorer, KeyCode::Char('G'));
     let text = screen(&mut explorer, 100, 30);
     assert!(
-        text.contains("9 records · ✓ 7 counted in the median · – 2 left out"),
+        text.contains("7 records · ✓ 7 counted in the median · – 0 left out"),
         "{text}"
     );
-    assert!(text.contains("Left out of the median:"), "{text}");
     press(&mut explorer, KeyCode::Esc);
     assert_eq!(explorer.screen, Screen::Results);
+
+    // ABL1 T315I has one IC50, and it is only a bound.
+    type_keys(&mut explorer, "/t315i");
+    press(&mut explorer, KeyCode::Enter);
+    while explorer.selected_group().expect("a row").key.standard_type != "IC50" {
+        press(&mut explorer, KeyCode::Down);
+    }
+    press(&mut explorer, KeyCode::Enter);
+    let text = screen(&mut explorer, 100, 30);
+    assert!(text.contains("ABL1 (T315I)"), "{text}");
+    assert!(
+        text.contains("✓ 0 counted in the median · – 1 left out"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Left out of the median: a bound, not an exact value"),
+        "{text}"
+    );
 }
 
 #[test]

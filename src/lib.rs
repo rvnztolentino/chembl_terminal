@@ -13,7 +13,7 @@
 //! # Scientific rules this crate enforces
 //!
 //! Measurements of different `standard_type` (Ki, Kd, IC50, EC50), different
-//! assay types and different units are never pooled. Every aggregate carries
+//! assay types, different units and different mutants are never pooled. Every aggregate carries
 //! `n` and its spread. A median is labelled a summary, never a measurement.
 //! Censored records (`>`, `<`) are flagged or dropped, never treated as exact.
 //! Missing data is counted and stated, never interpolated. Every filter is

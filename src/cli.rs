@@ -15,8 +15,8 @@ const ABOUT: &str = "Explore compound–target bioactivity data from ChEMBL";
 
 const LONG_ABOUT: &str = "Explore compound-target bioactivity data from ChEMBL.
 
-Measurements are grouped by target, assay type, measurement type (Ki, Kd, IC50,
-EC50) and unit, and are never pooled across them. Every summary is shown with
+Measurements are grouped by target, mutant form, assay type, measurement type
+(Ki, Kd, IC50, EC50) and unit, and are never pooled across them. Every summary is shown with
 its sample size and spread. Records that report a bound ('>' or '<') are
 flagged, never treated as exact values, and missing data is counted rather than
 filled in. Every filter in force is printed above the results.";

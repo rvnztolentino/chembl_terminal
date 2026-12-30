@@ -8,7 +8,7 @@ use crate::{
 };
 
 /// Bumped when the shape of the JSON changes in a breaking way.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Serialize)]
 struct Attribution {
@@ -45,7 +45,8 @@ pub fn render(report: &Report) -> Result<String, serde_json::Error> {
             citation_web_services: CITATION_WEB_SERVICES,
             note: ATTRIBUTION_NOTE,
         },
-        summary_semantics: "Each group is one target, assay type, standard_type and unit. `summary` is computed \
+        summary_semantics: "Each group is one target, mutant form, assay type, standard_type and unit. \
+             `variant` is the mutant as ChEMBL names it, or null when none is recorded. `summary` is computed \
              only from records whose relation is '='; n is its sample size. Censored records \
              ('>', '<', '>=', '<=') are listed in `censored_values` and never summarised. \
              Records with no value are counted in `n_missing_value` and never interpolated.",

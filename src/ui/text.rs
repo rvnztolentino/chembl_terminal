@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 
 use crate::analysis::{ActivityGroup, CensoredPolicy, Filters};
 use crate::app::{DataSource, Report};
-use crate::ui::RenderOptions;
+use crate::ui::{RenderOptions, target_label};
 use crate::util::{
     canonical_activity_type, format_age, format_property, format_utc, format_value, truncate,
 };
@@ -193,7 +193,7 @@ fn render_groups(out: &mut String, report: &Report, options: &RenderOptions) {
 
     let _ = writeln!(
         out,
-        "Bioactivity — one row per target × assay type × measurement type × unit (never pooled)"
+        "Bioactivity — one row per target × mutant × assay type × measurement type × unit (never pooled)"
     );
     let _ = writeln!(
         out,
@@ -206,7 +206,7 @@ fn render_groups(out: &mut String, report: &Report, options: &RenderOptions) {
 
     let target_width = rows
         .iter()
-        .map(|g| g.key.target.display_name().chars().count().min(34))
+        .map(|g| target_label(&g.key, usize::MAX).chars().count().min(34))
         .max()
         .unwrap_or(10)
         .max(6);
@@ -260,7 +260,7 @@ fn render_groups(out: &mut String, report: &Report, options: &RenderOptions) {
         let _ = writeln!(
             out,
             "{:<tw$}  {:<14}  {:<ow$}  {:<5}  {:<6}  {:<6}  {:>4}  {:>10}  {:>21}  {:>21}  {}",
-            truncate(group.key.target.display_name(), target_width),
+            target_label(&group.key, target_width),
             truncate(&group.key.target.chembl_id, 14),
             truncate(group.key.target.organism_label(), organism_width),
             group.key.assay_type.code(),
@@ -288,7 +288,7 @@ fn render_groups(out: &mut String, report: &Report, options: &RenderOptions) {
     out.push('\n');
     let _ = writeln!(
         out,
-        "FLAGS  >n censored records · ?n no relation recorded · ∅n no value recorded · !n ChEMBL data-validity warning · ×n potential duplicate · mut: assay used a mutant"
+        "FLAGS  >n censored records · ?n no relation recorded · ∅n no value recorded · !n ChEMBL data-validity warning · ×n potential duplicate"
     );
 }
 
@@ -309,9 +309,6 @@ pub(crate) fn flags(group: &ActivityGroup) -> String {
     }
     if group.n_potential_duplicate > 0 {
         parts.push(format!("×{}", group.n_potential_duplicate));
-    }
-    if !group.variants.is_empty() {
-        parts.push(format!("mut:{}", group.variants.join("/")));
     }
     parts.join(" ")
 }
@@ -336,7 +333,7 @@ fn render_records(out: &mut String, report: &Report, options: &RenderOptions) {
         let _ = writeln!(
             out,
             "  {} [{}] · assay {} · {} · {}",
-            group.key.target.display_name(),
+            target_label(&group.key, usize::MAX),
             group.key.target.chembl_id,
             group.key.assay_type,
             canonical_activity_type(&group.key.standard_type),

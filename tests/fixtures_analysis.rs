@@ -37,6 +37,7 @@ fn real_data_is_never_pooled_across_type_assay_or_unit() {
             assert_eq!(record.assay_type, group.key.assay_type);
             assert_eq!(record.units, group.key.units);
             assert_eq!(record.target, group.key.target);
+            assert_eq!(record.assay_variant_mutation, group.key.variant);
         }
         // Every summary is computed from exact values only.
         if let Some(summary) = &group.summary {
@@ -63,7 +64,8 @@ fn real_data_is_never_pooled_across_type_assay_or_unit() {
 #[test]
 fn the_abl1_binding_ic50_group_matches_a_hand_check() {
     // Hand-checked against the fixture: CHEMBL1862 / binding / IC50 / nM has
-    // nine records, seven of them exact values, median 98 nM, range 38-1100.
+    // seven records without a mutant, all exact, median 98 nM, range 38-1100.
+    // The two mutant records (T315I, T315N) are bounds, in rows of their own.
     let records = parsed_page();
     let analysis = analyse(&records, &Filters::default());
     let group = analysis
@@ -71,12 +73,13 @@ fn the_abl1_binding_ic50_group_matches_a_hand_check() {
         .iter()
         .find(|g| {
             g.key.target.chembl_id == "CHEMBL1862"
+                && g.key.variant.is_none()
                 && g.key.assay_type == AssayType::Binding
                 && g.key.standard_type == "IC50"
         })
         .expect("ABL1 binding IC50 group");
 
-    assert_eq!(group.n_records, 9);
+    assert_eq!(group.n_records, 7);
     let summary = group.summary.as_ref().expect("summary");
     assert_eq!(summary.n, 7);
     assert_eq!(summary.median, 98.0);
@@ -84,6 +87,35 @@ fn the_abl1_binding_ic50_group_matches_a_hand_check() {
     assert_eq!(summary.max, 1100.0);
     assert!(summary.has_spread());
     assert_eq!(group.key.units.as_deref(), Some("nM"));
+}
+
+#[test]
+fn each_abl1_mutant_keeps_its_own_kd() {
+    // Read by hand from the fixture. Pooled, these seven gave a "median" of
+    // 44 nM, which is only the Y253F value.
+    let analysis = analyse(&parsed_page(), &Filters::default());
+    let mut found: Vec<(Option<&str>, usize, f64)> = analysis
+        .groups
+        .iter()
+        .filter(|g| g.key.target.chembl_id == "CHEMBL1862" && g.key.standard_type == "KD")
+        .filter_map(|g| {
+            let summary = g.summary.as_ref()?;
+            Some((g.key.variant.as_deref(), summary.n, summary.median))
+        })
+        .collect();
+    found.sort_by_key(|(variant, ..)| *variant);
+    assert_eq!(
+        found,
+        [
+            (None, 1, 2.2),
+            (Some("E255K"), 1, 110.0),
+            (Some("H396P"), 1, 62.0),
+            (Some("M351T"), 1, 14.0),
+            (Some("Q252H"), 1, 24.0),
+            (Some("T315I"), 1, 6200.0),
+            (Some("Y253F"), 1, 44.0),
+        ]
+    );
 }
 
 #[test]

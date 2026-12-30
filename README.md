@@ -46,7 +46,8 @@ The cache lives at `~/.cache/chembl-terminal/chembl.sqlite3`. Set
 
 ## Reading results
 
-- Ki, Kd, IC50 and EC50 are never mixed, nor are different assay types or units.
+- Ki, Kd, IC50 and EC50 are never mixed, nor are different assay types, units or
+  mutant forms of a target.
 - Every median is a summary, shown with its sample size and spread.
 - Bounds (`>` or `<`) are flagged but never averaged as exact values.
 - Missing data is counted, never estimated.

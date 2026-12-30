@@ -11,6 +11,7 @@ use ratatui::widgets::{Block, Cell, Clear, List, ListItem, ListState, Paragraph,
 
 use super::state::{DetailRow, Explorer, FilterItem, Screen};
 use crate::analysis::{ActivityGroup, CensoredPolicy};
+use crate::ui::target_label;
 use crate::ui::text::flags;
 use crate::util::{canonical_activity_type, format_age, format_value, now_unix, truncate};
 use crate::{
@@ -89,7 +90,7 @@ fn draw_results(frame: &mut Frame, area: Rect, explorer: &mut Explorer) {
     );
     let footer = if explorer.screen == Screen::Search {
         vec![Line::from(vec![
-            "Search target name or ID: ".into(),
+            "Search target, mutant or ID: ".into(),
             explorer.search.clone().bold(),
             "█".into(),
             "   Enter keep · Esc clear".dim(),
@@ -374,7 +375,7 @@ fn draw_groups(frame: &mut Frame, area: Rect, explorer: &mut Explorer) {
 
     let rows = groups.iter().zip(&cells).map(|(group, c)| {
         let mut row = vec![
-            Cell::from(truncate_middle(group.key.target.display_name(), target)),
+            Cell::from(target_label(&group.key, target)),
             Cell::from(truncate(&c.organism, organism)),
             Cell::from(group.key.assay_type.code().to_string()),
             Cell::from(truncate(&c.kind, kind)),
@@ -415,10 +416,7 @@ fn draw_selected(frame: &mut Frame, area: Rect, explorer: &Explorer) {
             );
             let room = width.saturating_sub(rest.chars().count()).max(10);
             vec![
-                Line::from(vec![
-                    truncate_middle(target.display_name(), room).bold(),
-                    rest.into(),
-                ]),
+                Line::from(vec![target_label(&group.key, room).bold(), rest.into()]),
                 Line::from(summary_sentence(group)),
                 Line::from(caveats(group)).dim(),
             ]
@@ -452,8 +450,8 @@ fn summary_sentence(group: &ActivityGroup) -> String {
 fn caveats(group: &ActivityGroup) -> String {
     let mut parts = vec![format!("{} records", group.n_records)];
     parts.extend(group.missing_note());
-    if !group.variants.is_empty() {
-        parts.push(format!("mutants: {}", group.variants.join(", ")));
+    if group.key.is_unspecified_mutant() {
+        parts.push("ChEMBL does not say which mutant, so these may differ".to_string());
     }
     parts.join(" · ")
 }
@@ -467,7 +465,11 @@ fn draw_details(frame: &mut Frame, area: Rect, explorer: &mut Explorer) {
     };
     let target = &group.key.target;
     let mut header: Vec<Line> = wrap_text(
-        &format!("{} · {}", target.display_name(), target.chembl_id),
+        &format!(
+            "{} · {}",
+            target_label(&group.key, usize::MAX),
+            target.chembl_id
+        ),
         width,
     )
     .into_iter()
@@ -609,9 +611,6 @@ fn row_flags(row: &DetailRow<'_>) -> String {
     if record.potential_duplicate {
         parts.push("possible duplicate".to_string());
     }
-    if let Some(variant) = &record.assay_variant_mutation {
-        parts.push(format!("mutant {variant}"));
-    }
     parts.join(" · ")
 }
 
@@ -627,9 +626,6 @@ fn record_note(row: &DetailRow<'_>) -> String {
     }
     if record.potential_duplicate {
         parts.push("ChEMBL marks it a possible duplicate".to_string());
-    }
-    if let Some(variant) = &record.assay_variant_mutation {
-        parts.push(format!("mutant {variant}"));
     }
     if let Some(text) = &record.text_value {
         parts.push(format!("text value: {text}"));
@@ -737,7 +733,7 @@ const HELP: &[&str] = &[
     "g G or Home End   first or last row",
     "Enter             records behind the selected row",
     "Esc               go back, or clear the search",
-    "/                 search by target name or ChEMBL ID",
+    "/                 search by target name, mutant or ChEMBL ID",
     "f                 filters",
     "s                 change the sort order",
     "r                 reset filters and search",
@@ -746,6 +742,9 @@ const HELP: &[&str] = &[
     "",
     "# Reading a row",
     "Each row is one target, assay type, measurement type and unit. These are never mixed.",
+    "Mutant forms have their own rows, named in brackets: Tyrosine-protein kinase ABL1 (T315I).",
+    "(mutant?) means ChEMBL does not say which mutant, so such a row may mix several.",
+    "No brackets means no mutant is recorded, which does not prove the normal form was used.",
     "MEDIAN summarises N separate exact values. It is not itself a measurement.",
     "IQR is the middle half of those values, and RANGE is the lowest to the highest.",
     "Assay types: B binding, F functional, A ADMET, T toxicity, P physicochemical, U unassigned.",
@@ -756,7 +755,6 @@ const HELP: &[&str] = &[
     "?n   records without a usable relation (left out of the median)",
     "!n   records with a ChEMBL data-validity warning (left out unless you include them)",
     "×n   possible duplicates (counted unless you drop them)",
-    "mut: mutant forms of the target used in the assays",
 ];
 
 fn draw_help(frame: &mut Frame, area: Rect, explorer: &mut Explorer) {
@@ -844,23 +842,6 @@ fn key_lines(keys: &[&str], width: usize) -> Vec<Line<'static>> {
         .into_iter()
         .map(|line| Line::from(line).dim())
         .collect()
-}
-
-/// Shorten by cutting the middle: ChEMBL target names often differ only at
-/// the end, as in "Adenosine receptor A1" and "Adenosine receptor A2a".
-fn truncate_middle(text: &str, width: usize) -> String {
-    let length = text.chars().count();
-    if length <= width {
-        return text.to_string();
-    }
-    if width < 5 {
-        return truncate(text, width);
-    }
-    let tail = (width - 1) / 2;
-    let head = width - 1 - tail;
-    let start: String = text.chars().take(head).collect();
-    let end: String = text.chars().skip(length - tail).collect();
-    format!("{start}…{end}")
 }
 
 /// Join parts into as few lines as fit, breaking only between parts.

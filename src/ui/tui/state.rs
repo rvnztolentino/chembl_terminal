@@ -398,6 +398,10 @@ impl Explorer {
                 needle.is_empty()
                     || target.display_name().to_lowercase().contains(&needle)
                     || target.chembl_id.to_lowercase().contains(&needle)
+                    || groups[i]
+                        .key
+                        .mutant_label()
+                        .is_some_and(|mutant| mutant.to_lowercase().contains(&needle))
             })
             .collect();
         let sort = self.sort;
@@ -447,6 +451,7 @@ fn compare_groups(sort: Sort, a: &ActivityGroup, b: &ActivityGroup) -> Ordering 
         Sort::Target => name(a)
             .cmp(&name(b))
             .then_with(|| a.key.target.chembl_id.cmp(&b.key.target.chembl_id))
+            .then_with(|| a.key.variant.cmp(&b.key.variant))
             .then_with(|| kind(a).cmp(&kind(b)))
             .then_with(|| n(b).cmp(&n(a))),
         Sort::Median => kind(a)

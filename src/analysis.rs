@@ -2,8 +2,9 @@
 //!
 //! The scientific rules this module enforces:
 //!
-//! * Records are grouped by target **and** assay type **and** `standard_type`
-//!   **and** units. Ki, Kd, IC50 and EC50 are never pooled, and neither are
+//! * Records are grouped by target **and** mutant form **and** assay type
+//!   **and** `standard_type` **and** units. A mutant can bind a thousand times
+//!   more weakly than the usual protein, so the two never share a median. Ki, Kd, IC50 and EC50 are never pooled, and neither are
 //!   binding and functional assays, or nM and µg/mL.
 //! * A summary carries `n` and the spread it was computed from, always.
 //! * Censored records (`>`, `<`, `>=`, `<=`) never enter a summary.
@@ -113,10 +114,35 @@ pub struct RecordCounts {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct GroupKey {
     pub target: TargetRef,
+    /// Mutant form of the target, as ChEMBL writes it, e.g. `T315I`. `None`
+    /// means ChEMBL records no mutation, which is not proof of wild type.
+    pub variant: Option<String>,
     pub assay_type: AssayType,
     pub standard_type: String,
     /// `None` means ChEMBL reported no units for these records.
     pub units: Option<String>,
+}
+
+/// What ChEMBL writes when an assay used a mutant but the source did not say
+/// which. Such records may not all be the same mutant.
+const UNSPECIFIED_VARIANT: &str = "UNDEFINED MUTATION";
+
+impl GroupKey {
+    /// Short name of the mutant form; `mutant?` when ChEMBL cannot name it.
+    pub fn mutant_label(&self) -> Option<&str> {
+        self.variant.as_deref().map(|variant| {
+            if variant == UNSPECIFIED_VARIANT {
+                "mutant?"
+            } else {
+                variant
+            }
+        })
+    }
+
+    /// True when the records may come from several different mutants.
+    pub fn is_unspecified_mutant(&self) -> bool {
+        self.variant.as_deref() == Some(UNSPECIFIED_VARIANT)
+    }
 }
 
 /// A summary of the exact values in one group.
@@ -174,7 +200,7 @@ pub struct CensoredValue {
     pub value: Option<f64>,
 }
 
-/// One target / assay type / measurement type / units combination.
+/// One target / mutant / assay type / measurement type / units combination.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ActivityGroup {
     pub key: GroupKey,
@@ -192,8 +218,6 @@ pub struct ActivityGroup {
     /// Whether flagged records were allowed into the summary.
     pub validity_flagged_in_summary: bool,
     pub censored_values: Vec<CensoredValue>,
-    /// Mutant forms present among these records, e.g. `T315I`.
-    pub variants: Vec<String>,
     pub documents: usize,
     pub year_range: Option<(i64, i64)>,
     pub activity_ids: Vec<i64>,
@@ -325,6 +349,12 @@ pub fn analyse(records: &[ActivityRecord], filters: &Filters) -> Analysis {
     for record in kept {
         let key = GroupKey {
             target: record.target.clone(),
+            variant: record
+                .assay_variant_mutation
+                .as_deref()
+                .map(str::trim)
+                .filter(|variant| !variant.is_empty())
+                .map(str::to_string),
             assay_type: record.assay_type.clone(),
             standard_type: record.standard_type.to_ascii_uppercase(),
             units: record.units.clone(),
@@ -366,7 +396,6 @@ pub fn analyse(records: &[ActivityRecord], filters: &Filters) -> Analysis {
 fn build_group(key: GroupKey, records: &[&ActivityRecord], filters: &Filters) -> ActivityGroup {
     let mut exact_values: Vec<f64> = Vec::new();
     let mut censored_values: Vec<CensoredValue> = Vec::new();
-    let mut variants: Vec<String> = Vec::new();
     let mut documents: Vec<&str> = Vec::new();
     let mut activity_ids: Vec<i64> = Vec::with_capacity(records.len());
     let (mut n_exact, mut n_censored, mut n_unknown, mut n_missing) = (0, 0, 0, 0);
@@ -381,11 +410,6 @@ fn build_group(key: GroupKey, records: &[&ActivityRecord], filters: &Filters) ->
         }
         if record.potential_duplicate {
             n_duplicate += 1;
-        }
-        if let Some(variant) = &record.assay_variant_mutation
-            && !variants.iter().any(|v| v == variant)
-        {
-            variants.push(variant.clone());
         }
         if let Some(doc) = record.document_chembl_id.as_deref()
             && !documents.contains(&doc)
@@ -431,7 +455,6 @@ fn build_group(key: GroupKey, records: &[&ActivityRecord], filters: &Filters) ->
         }
     }
 
-    variants.sort();
     censored_values.sort_by(|a, b| {
         a.relation
             .cmp(&b.relation)
@@ -455,7 +478,6 @@ fn build_group(key: GroupKey, records: &[&ActivityRecord], filters: &Filters) ->
         n_potential_duplicate: n_duplicate,
         validity_flagged_in_summary: filters.include_validity_flagged,
         censored_values,
-        variants,
         documents: documents.len(),
         year_range: match (year_min, year_max) {
             (Some(lo), Some(hi)) => Some((lo, hi)),
@@ -511,6 +533,26 @@ fn build_notes(counts: &RecordCounts, groups: &[ActivityGroup], filters: &Filter
     if duplicates > 0 && !filters.exclude_potential_duplicates {
         notes.push(format!(
             "{duplicates} record(s) are marked potential duplicates by ChEMBL and still count towards n (--exclude-duplicates to drop them)."
+        ));
+    }
+
+    let on_mutants = |unspecified_only: bool| -> usize {
+        groups
+            .iter()
+            .filter(|g| g.key.variant.is_some())
+            .filter(|g| !unspecified_only || g.key.is_unspecified_mutant())
+            .map(|g| g.n_records)
+            .sum()
+    };
+    let (mutants, unspecified) = (on_mutants(false), on_mutants(true));
+    if mutants > 0 {
+        notes.push(format!(
+            "{mutants} record(s) tested a mutant form of the target; each mutant has its own row, named in brackets after the target."
+        ));
+    }
+    if unspecified > 0 {
+        notes.push(format!(
+            "{unspecified} of those do not say which mutant was used; rows marked (mutant?) may mix different ones."
         ));
     }
 
@@ -592,6 +634,43 @@ mod tests {
         assert_eq!(quantile(&[1.0, 2.0, 3.0, 4.0], 0.25), 1.75);
         assert_eq!(quantile(&[1.0, 2.0, 3.0, 4.0], 0.75), 3.25);
         assert_eq!(quantile(&[1.0, 2.0, 3.0, 4.0], 0.5), 2.5);
+    }
+
+    #[test]
+    fn mutant_forms_are_never_pooled() {
+        let mutant = |id, variant: &str, value| ActivityRecord {
+            assay_variant_mutation: Some(variant.to_string()),
+            ..record(id, "CHEMBL1862", "B", "Kd", "=", Some(value))
+        };
+        let records = vec![
+            record(1, "CHEMBL1862", "B", "Kd", "=", Some(2.0)),
+            record(2, "CHEMBL1862", "B", "Kd", "=", Some(4.0)),
+            mutant(3, "T315I", 6000.0),
+            mutant(4, "T315I", 8000.0),
+            mutant(5, "Q252H", 24.0),
+            // Blank is no mutant recorded, not a mutant without a name.
+            mutant(6, " ", 3.0),
+            mutant(7, "UNDEFINED MUTATION", 50.0),
+        ];
+        let analysis = analyse(&records, &Filters::default());
+        let median = |variant: Option<&str>| {
+            analysis
+                .groups
+                .iter()
+                .find(|g| g.key.variant.as_deref() == variant)
+                .and_then(|g| g.summary.as_ref())
+                .map(|s| (s.n, s.median))
+        };
+        assert_eq!(analysis.groups.len(), 4);
+        assert_eq!(median(None), Some((3, 3.0)));
+        assert_eq!(median(Some("T315I")), Some((2, 7000.0)));
+        assert_eq!(median(Some("Q252H")), Some((1, 24.0)));
+        assert_eq!(analysis.targets(), 1, "mutants are not extra targets");
+        assert!(
+            analysis.notes.iter().any(|n| n.contains("(mutant?)")),
+            "{:?}",
+            analysis.notes
+        );
     }
 
     #[test]

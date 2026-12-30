@@ -93,6 +93,23 @@ pub fn truncate(text: &str, width: usize) -> String {
     format!("{kept}…")
 }
 
+/// Shorten by cutting the middle: ChEMBL target names often differ only at
+/// the end, as in "Adenosine receptor A1" and "Adenosine receptor A2a".
+pub fn truncate_middle(text: &str, width: usize) -> String {
+    let length = text.chars().count();
+    if length <= width {
+        return text.to_string();
+    }
+    if width < 5 {
+        return truncate(text, width);
+    }
+    let tail = (width - 1) / 2;
+    let head = width - 1 - tail;
+    let start: String = text.chars().take(head).collect();
+    let end: String = text.chars().skip(length - tail).collect();
+    format!("{start}…{end}")
+}
+
 /// Format a value with enough significant digits to stay honest about
 /// magnitude, without pretending to precision ChEMBL did not report.
 pub fn format_value(value: f64) -> String {
