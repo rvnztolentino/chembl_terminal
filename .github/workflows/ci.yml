@@ -32,9 +32,12 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Lints
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       # The suite needs no network: it runs against the captured ChEMBL
-      # responses in tests/fixtures/ and a loopback test server.
+      # responses in crates/chembl_api/tests/fixtures/ and a loopback test server.
       - name: Tests
-        run: cargo test --all-targets
+        run: cargo test --workspace --all-targets
+
+      - name: Documentation examples
+        run: cargo test --workspace --doc

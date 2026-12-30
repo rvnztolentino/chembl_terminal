@@ -208,7 +208,14 @@ fn reason(status: u16) -> &'static str {
 
 /// Directory holding the responses captured from the real API.
 pub fn fixtures_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
+    // The terminal app's tests include this file too, from the workspace root.
+    let package = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let own = package.join("tests/fixtures");
+    if own.is_dir() {
+        own
+    } else {
+        package.join("crates/chembl_api/tests/fixtures")
+    }
 }
 
 pub fn fixture(name: &str) -> String {

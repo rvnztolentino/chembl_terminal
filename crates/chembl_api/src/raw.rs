@@ -1,10 +1,11 @@
 //! Serde types mirroring the ChEMBL REST API exactly as it answers.
 //!
 //! Every field name and every nullability decision here was derived from real
-//! responses saved under `tests/fixtures/`, not from documentation or memory.
+//! responses saved in the repository under
+//! `crates/chembl_api/tests/fixtures/`, not from documentation or memory.
 //! ChEMBL returns decimal numbers as JSON strings (`"493.62"`, `"40.0"`) and
-//! integers as JSON numbers, so numeric fields go through [`de_opt_f64`] /
-//! [`de_opt_i64`], which accept either.
+//! integers as JSON numbers, so numeric fields go through `de_opt_f64` /
+//! `de_opt_i64`, which accept either.
 
 use serde::de::{self, Unexpected};
 use serde::{Deserialize, Deserializer};

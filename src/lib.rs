@@ -2,9 +2,9 @@
 //!
 //! Layering:
 //!
-//! * [`domain`] — plain types, no I/O, no toolkit.
-//! * [`api`] — every HTTP request and every byte of ChEMBL JSON parsing.
-//!   It must not import from [`ui`], and must not know ratatui exists.
+//! * [`chembl_api`] — a separate crate with the plain types, every HTTP
+//!   request and every byte of ChEMBL JSON parsing. It cannot see this crate,
+//!   so it cannot depend on [`ui`] or know ratatui exists.
 //! * [`analysis`] — filtering, grouping and summarising, all pure.
 //! * [`cache`] — the SQLite copy that makes a second run work offline.
 //! * [`app`] — ties the three together into a [`app::Report`].
@@ -20,12 +20,20 @@
 //! printed with the flag that changes it.
 
 pub mod analysis;
-pub mod api;
 pub mod app;
 pub mod cache;
-pub mod domain;
 pub mod ui;
 pub mod util;
+
+/// How this program identifies itself to ChEMBL.
+pub fn user_agent() -> String {
+    format!(
+        "{}/{} (Rust CLI for ChEMBL bioactivity data; +{})",
+        env!("CARGO_PKG_NAME"),
+        env!("CARGO_PKG_VERSION"),
+        env!("CARGO_PKG_REPOSITORY")
+    )
+}
 
 /// ChEMBL data licence, as stated by EBI.
 ///

@@ -11,9 +11,9 @@ use std::time::Duration;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use thiserror::Error;
 
-use crate::api::ActivityQuery;
-use crate::domain::{ActivityRecord, AssayType, Compound, CompoundProperties, Relation, TargetRef};
 use crate::util::now_unix;
+use chembl_api::ActivityQuery;
+use chembl_api::{ActivityRecord, AssayType, Compound, CompoundProperties, Relation, TargetRef};
 
 /// Bumped whenever the table layout changes; an older file is rebuilt.
 const SCHEMA_VERSION: i64 = 1;

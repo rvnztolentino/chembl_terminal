@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
-use crate::domain::{ActivityRecord, AssayType, Relation, TargetRef};
+use chembl_api::{ActivityRecord, AssayType, Relation, TargetRef};
 
 /// What to do with records whose relation is `>`/`<`/`>=`/`<=`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -526,7 +526,7 @@ fn quantile(sorted: &[f64], q: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::TargetRef;
+    use chembl_api::TargetRef;
 
     fn record(
         id: i64,

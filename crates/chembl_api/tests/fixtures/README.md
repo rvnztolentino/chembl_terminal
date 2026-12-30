@@ -1,7 +1,7 @@
 # Captured ChEMBL responses
 
 These files are verbatim responses from the ChEMBL web services, saved with
-curl before any serde type in `src/api/raw.rs` was written. The tests parse
+curl before any serde type in `crates/chembl_api/src/raw.rs` was written. The tests parse
 them, so a field rename at ChEMBL fails the build instead of silently
 producing nulls.
 
@@ -26,7 +26,7 @@ ChEMBL release **ChEMBL_37** (released 2026-05-01).
 - `target_CHEMBL1862.json` — `/target/CHEMBL1862.json`
 
 `activity_CHEMBL941_page.json` is served by the loopback test server in
-`tests/support/mod.rs`; only its `page_meta` block is rewritten there, so the
+`crates/chembl_api/tests/support/mod.rs`; only its `page_meta` block is rewritten there, so the
 records themselves are always the ones ChEMBL sent.
 
 ## Licence and attribution
@@ -34,7 +34,8 @@ records themselves are always the ones ChEMBL sent.
 This data is from ChEMBL (EMBL-EBI) and is licensed under the Creative Commons
 Attribution-ShareAlike 3.0 Unported licence (CC BY-SA 3.0),
 https://creativecommons.org/licenses/by-sa/3.0/. It is redistributed here
-unmodified, under that licence, for testing.
+unmodified, under that licence, for testing. These files are kept out of the
+package published to crates.io.
 
 ChEMBL asks that ChEMBL IDs are preserved and that the release number is
 clearly displayed; both are stated above and by the program itself on every
@@ -57,7 +58,8 @@ If ChEMBL changes a field, re-capture rather than edit by hand, for example:
 
 ```bash
 curl -sS -A "chembl_terminal/0.1.0 (fixture capture)" \
-  "https://www.ebi.ac.uk/chembl/api/data/status.json" -o tests/fixtures/status.json
+  "https://www.ebi.ac.uk/chembl/api/data/status.json" \
+  -o crates/chembl_api/tests/fixtures/status.json
 ```
 
 Then run `cargo test` and fix whatever breaks.

@@ -7,13 +7,13 @@ use serde::Serialize;
 use thiserror::Error;
 
 use crate::analysis::{Analysis, Filters, analyse};
-use crate::api::{
+use crate::cache::{Cache, CacheError, FetchStamp};
+use crate::util::now_unix;
+use chembl_api::Compound;
+use chembl_api::{
     ActivityFetch, ActivityQuery, ApiError, ChemblClient, SkipReason, looks_like_chembl_id,
     normalise_chembl_id,
 };
-use crate::cache::{Cache, CacheError, FetchStamp};
-use crate::domain::Compound;
-use crate::util::now_unix;
 
 #[derive(Debug, Error)]
 pub enum AppError {
@@ -537,8 +537,8 @@ pub fn skip_reason_label(reason: SkipReason) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::ActivityRecord;
-    use crate::domain::{AssayType, CompoundProperties, Relation, TargetRef};
+    use chembl_api::ActivityRecord;
+    use chembl_api::{AssayType, CompoundProperties, Relation, TargetRef};
 
     fn compound() -> Compound {
         Compound {

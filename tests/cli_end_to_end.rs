@@ -1,6 +1,7 @@
 //! End-to-end runs of the `chembl` binary against the fixture server, and
 //! then offline from the cache it wrote.
 
+#[path = "../crates/chembl_api/tests/support/mod.rs"]
 mod support;
 
 use std::path::Path;
@@ -76,6 +77,13 @@ fn text_output_then_an_offline_run_from_the_cache() {
 
     let requests_online = server.request_count();
     assert!(requests_online > 0);
+    assert!(
+        server.requests().iter().all(|r| r
+            .user_agent
+            .as_deref()
+            .is_some_and(|agent| agent.starts_with("chembl_terminal/"))),
+        "the app must identify itself, not the library it uses"
+    );
 
     // ---- second run: offline, same compound, no network at all
     let offline = run(&["imatinib", "--cache-path", &cache, "--offline", "--quiet"]);

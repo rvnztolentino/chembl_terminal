@@ -8,14 +8,14 @@ use std::process::ExitCode;
 
 use clap::{CommandFactory, Parser};
 
-use chembl_terminal::api::{ChemblClient, ClientConfig};
+use chembl_api::{ChemblClient, ClientConfig};
 use chembl_terminal::app::{AppError, run_compound};
 use chembl_terminal::cache::{Cache, CacheError, default_cache_path};
 use chembl_terminal::ui::{json, text};
 use chembl_terminal::util::{format_age, format_utc, now_unix};
 use chembl_terminal::{
     ATTRIBUTION_NOTE, CITATION_DATABASE, CITATION_PRIMARY, CITATION_WEB_SERVICES, LICENSE_NAME,
-    LICENSE_URL,
+    LICENSE_URL, user_agent,
 };
 
 use cli::{CacheAction, Cli, Command};
@@ -111,7 +111,7 @@ fn run_query(cli: &Cli) -> Result<(), Failure> {
         let config = ClientConfig {
             base_url: cli.compound.api_base.clone(),
             max_retries: cli.compound.max_retries,
-            ..ClientConfig::default()
+            ..ClientConfig::new(user_agent())
         };
         Some(
             ChemblClient::new(config)
@@ -234,7 +234,7 @@ fn run_cache_command(action: &CacheAction, cache_path: Option<PathBuf>) -> Resul
 fn run_status(api_base: &str) -> Result<(), Failure> {
     let config = ClientConfig {
         base_url: api_base.to_string(),
-        ..ClientConfig::default()
+        ..ClientConfig::new(user_agent())
     };
     let mut client =
         ChemblClient::new(config).map_err(|error| Failure::new(error.to_string(), exit::USAGE))?;

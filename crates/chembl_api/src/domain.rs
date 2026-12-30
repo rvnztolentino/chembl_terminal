@@ -1,7 +1,5 @@
-//! Plain domain types shared by every layer.
-//!
-//! This module has no knowledge of HTTP, SQLite or any UI toolkit. `src/api`
-//! parses ChEMBL responses into these types; `src/ui` renders them.
+//! The plain types this crate hands out. They know nothing about HTTP; the
+//! `raw` module parses ChEMBL responses into them.
 
 use std::fmt;
 
@@ -82,8 +80,8 @@ impl TargetRef {
     }
 }
 
-/// ChEMBL assay type. Measurements from different assay types are never
-/// pooled, so this is part of every grouping key.
+/// ChEMBL assay type. Measurements from different assay types are not
+/// comparable and should not be pooled.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AssayType {
@@ -93,7 +91,7 @@ pub enum AssayType {
     Toxicity,
     Physicochemical,
     Unassigned,
-    /// A code ChEMBL introduced after this program was written.
+    /// A code ChEMBL introduced after this crate was written.
     Other(String),
 }
 
@@ -144,8 +142,8 @@ impl fmt::Display for AssayType {
 
 /// The relation between the reported value and the true one.
 ///
-/// Censored records (`>`, `>=`, `<`, `<=`) are never treated as exact numbers:
-/// they are counted and flagged, or dropped, but never summarised.
+/// Censored records (`>`, `>=`, `<`, `<=`) are bounds, not exact numbers, and
+/// must not be averaged as if they were.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Relation {

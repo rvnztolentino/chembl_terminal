@@ -1,0 +1,22 @@
+[package]
+name = "chembl_api"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "A small, polite, blocking client for the ChEMBL bioactivity REST API"
+repository = "https://github.com/rvnztolentino/chembl_terminal"
+readme = "README.md"
+keywords = ["chembl", "bioactivity", "cheminformatics", "api", "client"]
+categories = ["api-bindings", "science"]
+license = "MIT"
+# Only this crate's own MIT code is published. The tests stay in the
+# repository, because their fixtures are ChEMBL data under CC BY-SA 3.0.
+include = ["/src/**/*.rs", "/examples/**/*.rs", "/README.md", "/LICENSE"]
+
+# Ranges, not `=` pins: an exact pin in a library stops its users from
+# resolving any other version. Cargo.lock still fixes what this repo builds.
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.27"
+ureq = "3.6.1"

@@ -4,10 +4,10 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
+use chembl_api::AssayType;
+use chembl_api::DEFAULT_BASE_URL;
 use chembl_terminal::analysis::{CensoredPolicy, Filters};
-use chembl_terminal::api::DEFAULT_BASE_URL;
 use chembl_terminal::app::RunOptions;
-use chembl_terminal::domain::AssayType;
 use chembl_terminal::ui::RenderOptions;
 use chembl_terminal::util::parse_duration;
 

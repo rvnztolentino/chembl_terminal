@@ -5,7 +5,7 @@ mod support;
 
 use std::time::Duration;
 
-use chembl_terminal::api::{ActivityQuery, ApiError, ChemblClient, ClientConfig};
+use chembl_api::{ActivityQuery, ApiError, ChemblClient, ClientConfig};
 use support::{Reply, TestServer, activity_page, fixture, fixture_activity_count, fixture_reply};
 
 fn fast_client(base_url: String) -> ChemblClient {
@@ -28,7 +28,7 @@ fn query() -> ActivityQuery {
 }
 
 #[test]
-fn requests_identify_this_program_and_ask_for_json() {
+fn requests_identify_this_crate_by_default_and_ask_for_json() {
     let server = TestServer::start_with_fixtures();
     let mut client = fast_client(server.base_url());
 
@@ -39,14 +39,28 @@ fn requests_identify_this_program_and_ask_for_json() {
     assert_eq!(seen.len(), 1);
     let agent = seen[0].user_agent.clone().unwrap_or_default();
     assert!(
-        agent.starts_with("chembl_terminal/"),
-        "the User-Agent must name this program: {agent:?}"
+        agent.starts_with("chembl_api/"),
+        "the User-Agent must name this crate: {agent:?}"
     );
     assert!(
         agent.contains("ChEMBL"),
         "the User-Agent must say what it is doing: {agent:?}"
     );
     assert_eq!(seen[0].accept.as_deref(), Some("application/json"));
+}
+
+#[test]
+fn a_caller_identifies_itself_with_its_own_user_agent() {
+    let server = TestServer::start_with_fixtures();
+    let agent = "my_app/1.0 (+https://example.org/my_app)";
+    let mut client = ChemblClient::new(ClientConfig {
+        base_url: server.base_url(),
+        ..ClientConfig::new(agent)
+    })
+    .expect("client");
+    client.status().expect("status");
+
+    assert_eq!(server.requests()[0].user_agent.as_deref(), Some(agent));
 }
 
 #[test]

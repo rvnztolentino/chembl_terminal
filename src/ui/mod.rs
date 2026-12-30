@@ -1,4 +1,4 @@
-//! Presentation. Consumes the plain types from [`crate::domain`],
+//! Presentation. Consumes the plain types from [`chembl_api`],
 //! [`crate::analysis`] and [`crate::app`]; never performs I/O against ChEMBL.
 //!
 //! `text` is the renderer used by the CLI today. A ratatui front end can be

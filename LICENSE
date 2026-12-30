@@ -24,8 +24,9 @@ SOFTWARE.
 
 This licence covers this repository's own source code and documentation only.
 
-The files under `tests/fixtures/` are responses captured from the ChEMBL web
-services and remain ChEMBL data, licensed by EMBL-EBI under the Creative
-Commons Attribution-ShareAlike 3.0 Unported licence (CC BY-SA 3.0),
-https://creativecommons.org/licenses/by-sa/3.0/. See tests/fixtures/README.md
-for the release they came from and the citations ChEMBL asks for.
+The files under `crates/chembl_api/tests/fixtures/` are responses captured
+from the ChEMBL web services and remain ChEMBL data, licensed by EMBL-EBI
+under the Creative Commons Attribution-ShareAlike 3.0 Unported licence (CC
+BY-SA 3.0), https://creativecommons.org/licenses/by-sa/3.0/. See the
+README.md in that folder for the release they came from and the citations
+ChEMBL asks for.

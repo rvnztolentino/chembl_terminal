@@ -1,7 +1,7 @@
 //! A deliberately polite, blocking client for the ChEMBL web services.
 //!
 //! Politeness rules implemented here:
-//! * a descriptive `User-Agent` naming the program and its purpose,
+//! * a descriptive `User-Agent`, which callers set to name their own program,
 //! * one request at a time (no concurrency at all),
 //! * a minimum interval between requests,
 //! * exponential backoff honouring `Retry-After` on 429 and 5xx,
@@ -11,11 +11,11 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::api::error::ApiError;
-use crate::api::raw::{
+use crate::domain::{ActivityRecord, Compound, TargetRef};
+use crate::error::ApiError;
+use crate::raw::{
     RawActivity, RawActivityList, RawMolecule, RawMoleculeList, RawStatus, RawTarget, SkipReason,
 };
-use crate::domain::{ActivityRecord, Compound, TargetRef};
 
 /// Official base URL of the ChEMBL data web services.
 pub const DEFAULT_BASE_URL: &str = "https://www.ebi.ac.uk/chembl/api/data";
@@ -41,9 +41,24 @@ const ACTIVITY_FIELDS: &str = concat!(
 );
 
 /// Tunables for the HTTP client.
+///
+/// Start from [`ClientConfig::new`] with your own `User-Agent` and override
+/// what you need:
+///
+/// ```
+/// use chembl_api::ClientConfig;
+///
+/// let config = ClientConfig {
+///     max_retries: 1,
+///     ..ClientConfig::new("my_app/1.0 (+https://example.org/my_app)")
+/// };
+/// ```
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
+    /// Must be https, except for a loopback host.
     pub base_url: String,
+    /// Sent verbatim with every request. Name your program and a way to
+    /// reach you.
     pub user_agent: String,
     /// Minimum gap between two requests.
     pub min_request_interval: Duration,
@@ -51,12 +66,26 @@ pub struct ClientConfig {
     pub max_retries: u32,
     /// First backoff wait; doubles each attempt.
     pub initial_backoff: Duration,
+    /// Upper bound on any single wait, `Retry-After` included.
     pub max_backoff: Duration,
     /// End-to-end budget for one request, body included.
     pub request_timeout: Duration,
+    /// Activities per request, clamped to 1..=[`MAX_PAGE_SIZE`].
     pub page_size: u32,
 }
 
+impl ClientConfig {
+    /// The default settings, identifying your program to ChEMBL.
+    pub fn new(user_agent: impl Into<String>) -> Self {
+        Self {
+            user_agent: user_agent.into(),
+            ..Self::default()
+        }
+    }
+}
+
+/// Identifies this crate rather than your program; prefer
+/// [`ClientConfig::new`].
 impl Default for ClientConfig {
     fn default() -> Self {
         Self {
@@ -72,11 +101,11 @@ impl Default for ClientConfig {
     }
 }
 
-/// A descriptive agent string: who is calling, which version, and where to
-/// read about it, as EBI asks of automated clients.
+/// The fallback agent string, naming this crate and its repository. It cannot
+/// say who is calling, so real programs should set their own.
 pub fn default_user_agent() -> String {
     format!(
-        "{}/{} (Rust CLI for ChEMBL bioactivity data; +{})",
+        "{}/{} (Rust client for the ChEMBL web services; +{})",
         env!("CARGO_PKG_NAME"),
         env!("CARGO_PKG_VERSION"),
         env!("CARGO_PKG_REPOSITORY")
@@ -96,7 +125,8 @@ pub struct ChemblStatus {
 pub struct ActivityQuery {
     /// `standard_type` values, filtered server-side. Empty means no filter.
     pub standard_types: Vec<String>,
-    /// Stop after this many rows, so one compound cannot pull the database.
+    /// Stop fetching once this many rows are held, so one compound cannot
+    /// pull the database. Pages are kept whole, so slightly more may return.
     pub max_records: usize,
 }
 
@@ -132,6 +162,7 @@ pub struct ActivityFetch {
 }
 
 impl ActivityFetch {
+    /// Number of rows skipped, for any reason.
     pub fn skipped_total(&self) -> usize {
         self.skipped.iter().map(|(_, n)| n).sum()
     }
@@ -145,6 +176,8 @@ pub struct ChemblClient {
 }
 
 impl ChemblClient {
+    /// Build a client. Fails only when `base_url` is not acceptable; no
+    /// request is made.
     pub fn new(config: ClientConfig) -> Result<Self, ApiError> {
         let base = validate_base_url(&config.base_url)?;
         let localhost_only_http = base.starts_with("http://");
@@ -167,10 +200,12 @@ impl ChemblClient {
         })
     }
 
+    /// A client with [`ClientConfig::default`], for quick experiments.
     pub fn with_defaults() -> Result<Self, ApiError> {
         Self::new(ClientConfig::default())
     }
 
+    /// The base URL in use, without a trailing slash.
     pub fn base_url(&self) -> &str {
         &self.config.base_url
     }
@@ -265,6 +300,9 @@ impl ChemblClient {
 
     /// Page through every activity for a molecule, in `activity_id` order so
     /// paging is stable, de-duplicating by `activity_id`.
+    ///
+    /// `progress` is called after each page with the records held so far and
+    /// ChEMBL's reported total.
     pub fn activities(
         &mut self,
         molecule_chembl_id: &str,
@@ -566,7 +604,7 @@ mod tests {
     #[test]
     fn user_agent_names_the_project_and_its_repository() {
         let agent = default_user_agent();
-        assert!(agent.starts_with("chembl_terminal/"), "{agent}");
+        assert!(agent.starts_with("chembl_api/"), "{agent}");
         assert!(agent.contains("ChEMBL"), "{agent}");
         assert!(
             agent.contains("https://github.com/rvnztolentino/chembl_terminal"),

@@ -4,12 +4,12 @@ use std::fmt::Write as _;
 
 use crate::analysis::{ActivityGroup, CensoredPolicy, Filters};
 use crate::app::{DataSource, Report};
-use crate::domain::Compound;
 use crate::ui::RenderOptions;
 use crate::util::{
     canonical_activity_type, format_age, format_property, format_utc, format_value, truncate,
 };
 use crate::{CITATION_DATABASE, LICENSE_NAME, LICENSE_URL};
+use chembl_api::Compound;
 
 /// Render the whole report as text.
 pub fn render(report: &Report, options: &RenderOptions) -> String {
@@ -404,7 +404,7 @@ mod tests {
     use super::*;
     use crate::analysis::{Analysis, analyse};
     use crate::app::{FetchInfo, Provenance};
-    use crate::domain::{ActivityRecord, AssayType, CompoundProperties, Relation, TargetRef};
+    use chembl_api::{ActivityRecord, AssayType, CompoundProperties, Relation, TargetRef};
 
     fn record(id: i64, relation: &str, value: Option<f64>) -> ActivityRecord {
         ActivityRecord {
