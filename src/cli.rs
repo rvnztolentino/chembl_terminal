@@ -44,6 +44,15 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Explore a compound's results interactively.
+    Tui {
+        /// Compound name, trade name or ChEMBL ID (e.g. imatinib, CHEMBL941).
+        #[arg(value_name = "COMPOUND")]
+        query: String,
+
+        #[command(flatten)]
+        source: SourceArgs,
+    },
     /// Inspect or clear the local cache.
     Cache {
         #[command(subcommand)]
@@ -120,6 +129,17 @@ pub struct CompoundArgs {
     #[arg(long)]
     pub show_records: bool,
 
+    #[command(flatten)]
+    pub source: SourceArgs,
+
+    /// Suppress progress messages on stderr.
+    #[arg(long, short = 'q')]
+    pub quiet: bool,
+}
+
+/// Where the records come from: shared by the plain command and `tui`.
+#[derive(Debug, Args)]
+pub struct SourceArgs {
     /// Stop after this many activity records.
     #[arg(long, value_name = "N", default_value_t = 5_000)]
     pub max_records: usize,
@@ -151,10 +171,22 @@ pub struct CompoundArgs {
     /// ChEMBL API base URL (https, or http on localhost for testing).
     #[arg(long, value_name = "URL", default_value = DEFAULT_BASE_URL)]
     pub api_base: String,
+}
 
-    /// Suppress progress messages on stderr.
-    #[arg(long, short = 'q')]
-    pub quiet: bool,
+impl SourceArgs {
+    pub fn to_run_options(&self, filters: Filters) -> Result<RunOptions, String> {
+        if self.max_records == 0 {
+            return Err("--max-records must be at least 1".to_string());
+        }
+        Ok(RunOptions {
+            filters,
+            max_records: self.max_records,
+            max_age: parse_duration(&self.max_age)?,
+            offline: self.offline,
+            refresh: self.refresh,
+            no_cache: self.no_cache,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -212,33 +244,21 @@ impl CompoundArgs {
             }
         }
 
-        if self.max_records == 0 {
-            return Err("--max-records must be at least 1".to_string());
-        }
         if self.limit == 0 {
             return Err("--limit must be at least 1".to_string());
         }
 
-        let max_age = parse_duration(&self.max_age)?;
-
-        Ok(RunOptions {
-            filters: Filters {
-                activity_types,
-                assay_types,
-                organism: self
-                    .organism
-                    .as_ref()
-                    .map(|o| o.trim().to_string())
-                    .filter(|o| !o.is_empty()),
-                censored: self.censored.into(),
-                include_validity_flagged: self.include_flagged,
-                exclude_potential_duplicates: self.exclude_duplicates,
-            },
-            max_records: self.max_records,
-            max_age,
-            offline: self.offline,
-            refresh: self.refresh,
-            no_cache: self.no_cache,
+        self.source.to_run_options(Filters {
+            activity_types,
+            assay_types,
+            organism: self
+                .organism
+                .as_ref()
+                .map(|o| o.trim().to_string())
+                .filter(|o| !o.is_empty()),
+            censored: self.censored.into(),
+            include_validity_flagged: self.include_flagged,
+            exclude_potential_duplicates: self.exclude_duplicates,
         })
     }
 
@@ -323,9 +343,9 @@ mod tests {
     #[test]
     fn retries_default_to_three_and_can_be_turned_off() {
         let cli = Cli::try_parse_from(["chembl", "x"]).expect("parse");
-        assert_eq!(cli.compound.max_retries, 3);
+        assert_eq!(cli.compound.source.max_retries, 3);
         let cli = Cli::try_parse_from(["chembl", "x", "--max-retries", "0"]).expect("parse");
-        assert_eq!(cli.compound.max_retries, 0);
+        assert_eq!(cli.compound.source.max_retries, 0);
     }
 
     #[test]

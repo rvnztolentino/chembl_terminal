@@ -1,0 +1,891 @@
+//! Drawing the explorer. Reads [`Explorer`] and writes to a frame; the only
+//! state it changes is scroll positions, which depend on the screen size.
+
+use std::time::Duration;
+
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Style, Stylize};
+use ratatui::text::{Line, Text};
+use ratatui::widgets::{Block, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table};
+
+use super::state::{DetailRow, Explorer, FilterItem, Screen};
+use crate::analysis::{ActivityGroup, CensoredPolicy};
+use crate::ui::text::flags;
+use crate::util::{canonical_activity_type, format_age, format_value, now_unix, truncate};
+use crate::{
+    CITATION_DATABASE, CITATION_PRIMARY, CITATION_WEB_SERVICES, LICENSE_NAME, LICENSE_URL,
+};
+
+/// Below this the numbers would no longer fit beside their sample size and
+/// spread, so nothing is drawn rather than something misleading.
+pub const MIN_WIDTH: u16 = 72;
+pub const MIN_HEIGHT: u16 = 20;
+
+/// From this width the full range gets its own column.
+const WIDE: u16 = 136;
+
+const WARNING: Style = Style::new().fg(Color::Yellow);
+const SELECTED: Style = Style::new().reversed();
+
+pub fn draw_loading(frame: &mut Frame, query: &str, message: &str, elapsed: Duration) {
+    let lines = vec![
+        Line::from(format!("Loading {query}")).bold(),
+        Line::from(""),
+        Line::from(message.to_string()),
+        Line::from(format!(
+            "{} s · large compounds can take over a minute",
+            elapsed.as_secs()
+        ))
+        .dim(),
+        Line::from(""),
+        Line::from("q quit").dim(),
+    ];
+    let area = frame
+        .area()
+        .centered_vertically(Constraint::Length(lines.len() as u16));
+    frame.render_widget(Paragraph::new(lines).centered(), area);
+}
+
+pub fn draw(frame: &mut Frame, explorer: &mut Explorer) {
+    let area = frame.area();
+    if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
+        let text = format!(
+            "This window is too small.\nMake it at least {MIN_WIDTH}×{MIN_HEIGHT} (now {}×{}).\nq quit",
+            area.width, area.height
+        );
+        frame.render_widget(Paragraph::new(text), area);
+        return;
+    }
+
+    match explorer.base_screen() {
+        Screen::Details => draw_details(frame, area, explorer),
+        base => {
+            draw_results(frame, area, explorer);
+            if base == Screen::Filters {
+                draw_filters(frame, area, explorer);
+            }
+        }
+    }
+    if explorer.screen == Screen::Help {
+        draw_help(frame, area, explorer);
+    }
+}
+
+// ---------------------------------------------------------------- results
+
+fn draw_results(frame: &mut Frame, area: Rect, explorer: &mut Explorer) {
+    let width = usize::from(area.width);
+    let mut header = title_lines(explorer, width);
+    header.extend(
+        wrap_parts(&filter_parts(explorer), " │ ", width)
+            .into_iter()
+            .map(Line::from),
+    );
+    header.extend(
+        wrap_parts(&count_parts(explorer), " · ", width)
+            .into_iter()
+            .map(|line| Line::from(line).dim()),
+    );
+    let footer = if explorer.screen == Screen::Search {
+        vec![Line::from(vec![
+            "Search target name or ID: ".into(),
+            explorer.search.clone().bold(),
+            "█".into(),
+            "   Enter keep · Esc clear".dim(),
+        ])]
+    } else {
+        key_lines(
+            &[
+                "↑↓ move",
+                "Enter details",
+                "/ search",
+                "f filters",
+                "s sort",
+                "r reset",
+                "? help",
+                "q quit",
+            ],
+            width,
+        )
+    };
+
+    // Warnings get what the table and the row below it can spare, and always
+    // at least one line.
+    let taken = header.len() + footer.len() + 4 + 6;
+    let room = usize::from(area.height)
+        .saturating_sub(taken)
+        .clamp(1, usize::from(area.height / 4));
+    header.extend(warning_lines(explorer, width, room));
+
+    let [header_area, table_area, selected_area, footer_area] = Layout::vertical([
+        Constraint::Length(header.len() as u16),
+        Constraint::Min(4),
+        Constraint::Length(4),
+        Constraint::Length(footer.len() as u16),
+    ])
+    .areas(area);
+
+    frame.render_widget(Paragraph::new(header), header_area);
+    frame.render_widget(Paragraph::new(footer), footer_area);
+    draw_groups(frame, table_area, explorer);
+    draw_selected(frame, selected_area, explorer);
+}
+
+fn title_lines(explorer: &Explorer, width: usize) -> Vec<Line<'static>> {
+    let compound = &explorer.loaded.compound;
+    let provenance = &explorer.loaded.provenance;
+    let age = (now_unix() - provenance.fetched_at).max(0);
+    let parts = [
+        compound.display_name().to_string(),
+        compound.chembl_id.clone(),
+        provenance
+            .chembl_release
+            .clone()
+            .unwrap_or_else(|| "release not reported".to_string()),
+        provenance.source.label().to_string(),
+        format!("fetched {}", format_age(age)),
+    ];
+    wrap_parts(&parts, " · ", width)
+        .into_iter()
+        .map(|line| Line::from(line).bold())
+        .collect()
+}
+
+/// Every filter in force, always on screen.
+fn filter_parts(explorer: &Explorer) -> Vec<String> {
+    let filters = &explorer.filters;
+    let types: Vec<String> = filters
+        .activity_types
+        .iter()
+        .map(|t| canonical_activity_type(t))
+        .collect();
+    let assays: Vec<&str> = filters.assay_types.iter().map(|t| t.code()).collect();
+    let mut parts = vec![
+        format!("Type: {}", types.join(" ")),
+        format!(
+            "Assay: {}",
+            if assays.is_empty() {
+                "all".to_string()
+            } else {
+                assays.join(" ")
+            }
+        ),
+        format!("Organism: {}", filters.organism.as_deref().unwrap_or("all")),
+        format!(
+            "Bounds: {}",
+            match filters.censored {
+                CensoredPolicy::Flag => "flagged, not averaged",
+                CensoredPolicy::Drop => "dropped",
+                CensoredPolicy::Only => "only these",
+            }
+        ),
+        format!(
+            "ChEMBL warnings: {}",
+            if filters.include_validity_flagged {
+                "in medians"
+            } else {
+                "not in medians"
+            }
+        ),
+        format!(
+            "Duplicates: {}",
+            if filters.exclude_potential_duplicates {
+                "dropped"
+            } else {
+                "counted"
+            }
+        ),
+    ];
+    if !explorer.search.trim().is_empty() {
+        parts.push(format!(
+            "Search: \"{}\" hides {} of {} rows",
+            explorer.search.trim(),
+            explorer.hidden_by_search(),
+            explorer.analysis.groups.len()
+        ));
+    }
+    parts.push(format!("Sort: {}", explorer.sort.label()));
+    parts
+}
+
+/// What was read, and what is not in the medians.
+fn count_parts(explorer: &Explorer) -> Vec<String> {
+    let counts = &explorer.analysis.counts;
+    let total = |of: fn(&ActivityGroup) -> usize| -> usize {
+        explorer.analysis.groups.iter().map(of).sum()
+    };
+    let mut parts = vec![
+        format!("{} records", counts.fetched),
+        format!("{} removed by filters", counts.fetched - counts.kept),
+        format!("{} rows", explorer.analysis.groups.len()),
+    ];
+    for (n, label) in [
+        (total(|g| g.n_censored), "bounds"),
+        (total(|g| g.n_missing_value), "without a value"),
+        (total(|g| g.n_unknown_relation), "without a usable relation"),
+        (total(|g| g.n_validity_flagged), "with a ChEMBL warning"),
+        (total(|g| g.n_potential_duplicate), "possible duplicates"),
+    ] {
+        if n > 0 {
+            parts.push(format!("{n} {label}"));
+        }
+    }
+    parts
+}
+
+fn warning_lines(explorer: &Explorer, width: usize, room: usize) -> Vec<Line<'static>> {
+    let mut lines: Vec<String> = explorer
+        .loaded
+        .warnings
+        .iter()
+        .flat_map(|warning| wrap_text(&format!("! {warning}"), width))
+        .collect();
+    if lines.len() > room {
+        lines.truncate(room.saturating_sub(1));
+        lines.push("! More warnings about these records: press ?".to_string());
+    }
+    lines
+        .into_iter()
+        .map(|line| Line::from(line).style(WARNING))
+        .collect()
+}
+
+/// The text of one results row, before it is fitted to the screen.
+struct GroupCells {
+    organism: String,
+    kind: String,
+    unit: String,
+    n: String,
+    median: String,
+    iqr: String,
+    range: String,
+    flags: String,
+}
+
+impl GroupCells {
+    fn new(group: &ActivityGroup) -> Self {
+        let (n, median, iqr, range) = match &group.summary {
+            Some(s) if s.has_spread() => (
+                s.n.to_string(),
+                format_value(s.median),
+                format!("{}–{}", format_value(s.q1), format_value(s.q3)),
+                format!("{}–{}", format_value(s.min), format_value(s.max)),
+            ),
+            Some(s) => (
+                s.n.to_string(),
+                format_value(s.median),
+                "no spread".to_string(),
+                "no spread".to_string(),
+            ),
+            None => ("0".to_string(), "—".into(), "—".into(), "—".into()),
+        };
+        Self {
+            organism: group.key.target.organism_label().to_string(),
+            kind: canonical_activity_type(&group.key.standard_type),
+            unit: group.key.units.as_deref().unwrap_or("none").to_string(),
+            n,
+            median,
+            iqr,
+            range,
+            flags: flags(group),
+        }
+    }
+}
+
+fn draw_groups(frame: &mut Frame, area: Rect, explorer: &mut Explorer) {
+    let position = explorer.table.selected().map_or(0, |i| i + 1);
+    let block = Block::new()
+        .borders(ratatui::widgets::Borders::TOP)
+        .title(format!(" row {position} of {} ", explorer.rows.len()));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if explorer.rows.is_empty() {
+        let text = if explorer.loaded.records.is_empty() {
+            "ChEMBL has no Ki, Kd, IC50 or EC50 records for this compound."
+        } else {
+            "No rows match these filters and this search. Press r to reset them."
+        };
+        frame.render_widget(Paragraph::new(text), inner);
+        return;
+    }
+    explorer.page = usize::from(inner.height.saturating_sub(1)).max(1);
+
+    let groups: Vec<&ActivityGroup> = explorer
+        .rows
+        .iter()
+        .map(|&i| &explorer.analysis.groups[i])
+        .collect();
+    let cells: Vec<GroupCells> = groups.iter().map(|g| GroupCells::new(g)).collect();
+
+    let wide = inner.width >= WIDE;
+    // Numbers are never cut short; the names give way instead.
+    let kind = widest(&cells, "TYPE", 8, |c| &c.kind);
+    let unit = widest(&cells, "UNIT", if wide { 14 } else { 7 }, |c| &c.unit);
+    let n = widest(&cells, "N", usize::MAX, |c| &c.n);
+    let median = widest(&cells, "MEDIAN", usize::MAX, |c| &c.median);
+    let iqr = widest(&cells, "IQR", usize::MAX, |c| &c.iqr);
+    let range = widest(&cells, "RANGE", usize::MAX, |c| &c.range);
+    let mut flag = widest(&cells, "FLAGS", if wide { 24 } else { 10 }, |c| &c.flags);
+    let mut organism = widest(&cells, "ORGANISM", if wide { 24 } else { 11 }, |c| {
+        &c.organism
+    });
+
+    // When space is short, names and flags shrink so the numbers stay whole.
+    // The selected row spells out whatever was shortened.
+    let mut numbers = kind + unit + n + median + iqr + 5;
+    if wide {
+        numbers += range;
+    }
+    let gaps = if wide { 9 } else { 8 };
+    let spare = usize::from(inner.width).saturating_sub(2 + gaps + numbers);
+    while organism + flag + 10 > spare && organism > 8 {
+        organism -= 1;
+    }
+    while organism + flag + 10 > spare && flag > 5 {
+        flag -= 1;
+    }
+    let target = spare.saturating_sub(organism + flag);
+
+    let mut fixed = vec![organism, 5, kind, unit, n, median, iqr];
+    if wide {
+        fixed.push(range);
+    }
+    fixed.push(flag);
+
+    let mut widths = vec![Constraint::Length(target as u16)];
+    widths.extend(fixed.iter().map(|&w| Constraint::Length(w as u16)));
+
+    let mut titles = vec![
+        Cell::from("TARGET"),
+        Cell::from("ORGANISM"),
+        Cell::from("ASSAY"),
+        Cell::from("TYPE"),
+        Cell::from("UNIT"),
+        right("N"),
+        right("MEDIAN"),
+        right("IQR"),
+    ];
+    if wide {
+        titles.push(right("RANGE"));
+    }
+    titles.push(Cell::from("FLAGS"));
+
+    let rows = groups.iter().zip(&cells).map(|(group, c)| {
+        let mut row = vec![
+            Cell::from(truncate_middle(group.key.target.display_name(), target)),
+            Cell::from(truncate(&c.organism, organism)),
+            Cell::from(group.key.assay_type.code().to_string()),
+            Cell::from(truncate(&c.kind, kind)),
+            Cell::from(truncate(&c.unit, unit)),
+            right(&c.n),
+            right(&c.median),
+            right(&c.iqr),
+        ];
+        if wide {
+            row.push(right(&c.range));
+        }
+        row.push(Cell::from(truncate(&c.flags, flag)));
+        Row::new(row)
+    });
+
+    let table = Table::new(rows, widths)
+        .header(Row::new(titles).bold())
+        .column_spacing(1)
+        .row_highlight_style(SELECTED)
+        .highlight_symbol("▶ ");
+    frame.render_stateful_widget(table, inner, &mut explorer.table);
+}
+
+fn draw_selected(frame: &mut Frame, area: Rect, explorer: &Explorer) {
+    let block = Block::new()
+        .borders(ratatui::widgets::Borders::TOP)
+        .title(" selected row ");
+    let width = usize::from(area.width);
+    let lines = match explorer.selected_group() {
+        None => Vec::new(),
+        Some(group) => {
+            let target = &group.key.target;
+            let rest = format!(
+                " · {} · {} · assay {}",
+                target.chembl_id,
+                target.organism_label(),
+                group.key.assay_type
+            );
+            let room = width.saturating_sub(rest.chars().count()).max(10);
+            vec![
+                Line::from(vec![
+                    truncate_middle(target.display_name(), room).bold(),
+                    rest.into(),
+                ]),
+                Line::from(summary_sentence(group)),
+                Line::from(caveats(group)).dim(),
+            ]
+        }
+    };
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+/// The median with its sample size and spread, in words.
+fn summary_sentence(group: &ActivityGroup) -> String {
+    let kind = canonical_activity_type(&group.key.standard_type);
+    let unit = group.key.units.as_deref().unwrap_or("(no unit)");
+    match &group.summary {
+        Some(s) if s.has_spread() => format!(
+            "{kind} median {} {unit} from {} values · IQR {}–{} · range {}–{}",
+            format_value(s.median),
+            s.n,
+            format_value(s.q1),
+            format_value(s.q3),
+            format_value(s.min),
+            format_value(s.max)
+        ),
+        Some(s) => format!(
+            "{kind} {} {unit} · a single value, so there is no spread",
+            format_value(s.median)
+        ),
+        None => format!("{kind} in {unit} · no exact values, so there is no median"),
+    }
+}
+
+fn caveats(group: &ActivityGroup) -> String {
+    let mut parts = vec![format!("{} records", group.n_records)];
+    parts.extend(group.missing_note());
+    if !group.variants.is_empty() {
+        parts.push(format!("mutants: {}", group.variants.join(", ")));
+    }
+    parts.join(" · ")
+}
+
+// ---------------------------------------------------------------- details
+
+fn draw_details(frame: &mut Frame, area: Rect, explorer: &mut Explorer) {
+    let width = usize::from(area.width);
+    let Some(group) = explorer.selected_group() else {
+        return;
+    };
+    let target = &group.key.target;
+    let mut header: Vec<Line> = wrap_text(
+        &format!("{} · {}", target.display_name(), target.chembl_id),
+        width,
+    )
+    .into_iter()
+    .take(3)
+    .map(|line| Line::from(line).bold())
+    .collect();
+    header.push(Line::from(format!(
+        "{} · assay {}",
+        target.organism_label(),
+        group.key.assay_type
+    )));
+    header.push(Line::from(summary_sentence(group)));
+    header.push(Line::from(caveats(group)).dim());
+    let unit = group.key.units.as_deref().unwrap_or("no unit").to_string();
+
+    let rows = explorer.detail_rows();
+    let counted = rows.iter().filter(|row| row.excluded.is_none()).count();
+    let selected = explorer.details.selected().unwrap_or(0);
+    let note: Vec<Line> = rows.get(selected).map_or_else(Vec::new, |row| {
+        wrap_text(&record_note(row), width)
+            .into_iter()
+            .take(3)
+            .map(Line::from)
+            .collect()
+    });
+
+    let footer = key_lines(&["↑↓ move", "Esc back", "? help", "q quit"], width);
+    let [header_area, table_area, note_area, footer_area] = Layout::vertical([
+        Constraint::Length(header.len() as u16),
+        Constraint::Min(4),
+        Constraint::Length(4),
+        Constraint::Length(footer.len() as u16),
+    ])
+    .areas(area);
+
+    let block = Block::new()
+        .borders(ratatui::widgets::Borders::TOP)
+        .title(format!(
+            " {} records · ✓ {counted} counted in the median · – {} left out ",
+            rows.len(),
+            rows.len() - counted
+        ));
+    let inner = block.inner(table_area);
+    let page = usize::from(inner.height.saturating_sub(1)).max(1);
+
+    let values: Vec<String> = rows.iter().map(value_text).collect();
+    let value_title = format!("VALUE ({unit})");
+    let value_width = values
+        .iter()
+        .map(|v| v.chars().count())
+        .chain([value_title.chars().count()])
+        .max()
+        .unwrap_or(5);
+    let table_rows: Vec<Row> = rows
+        .iter()
+        .zip(&values)
+        .map(|(row, value)| {
+            let record = row.record;
+            let missing = "—".to_string();
+            Row::new(vec![
+                Cell::from(if row.excluded.is_none() { "✓" } else { "–" }),
+                right(value),
+                Cell::from(
+                    record
+                        .document_year
+                        .map_or(missing.clone(), |y| y.to_string()),
+                ),
+                Cell::from(record.activity_id.to_string()),
+                Cell::from(record.assay_chembl_id.clone().unwrap_or(missing)),
+                Cell::from(row_flags(row)),
+            ])
+        })
+        .collect();
+    let table = Table::new(
+        table_rows,
+        [
+            Constraint::Length(1),
+            Constraint::Length(value_width as u16),
+            Constraint::Length(4),
+            Constraint::Length(11),
+            Constraint::Length(13),
+            Constraint::Min(10),
+        ],
+    )
+    .header(
+        Row::new(vec![
+            Cell::from(""),
+            right(&value_title),
+            Cell::from("YEAR"),
+            Cell::from("ACTIVITY ID"),
+            Cell::from("ASSAY"),
+            Cell::from("NOTES"),
+        ])
+        .bold(),
+    )
+    .column_spacing(2)
+    .row_highlight_style(SELECTED)
+    .highlight_symbol("▶ ");
+
+    frame.render_widget(Paragraph::new(header), header_area);
+    frame.render_widget(block, table_area);
+    frame.render_widget(
+        Paragraph::new(note).block(
+            Block::new()
+                .borders(ratatui::widgets::Borders::TOP)
+                .title(" selected record "),
+        ),
+        note_area,
+    );
+    frame.render_widget(Paragraph::new(footer), footer_area);
+    frame.render_stateful_widget(table, inner, &mut explorer.details);
+    explorer.page = page;
+}
+
+/// A single measurement as ChEMBL reports it, without rounding.
+fn value_text(row: &DetailRow<'_>) -> String {
+    let record = row.record;
+    match record.value {
+        None => "no value".to_string(),
+        Some(value) => {
+            let size = value.abs();
+            let number = if size != 0.0 && !(1e-4..1e12).contains(&size) {
+                format!("{value:e}")
+            } else {
+                value.to_string()
+            };
+            format!("{} {number}", record.relation.symbol())
+        }
+    }
+}
+
+/// Short notes for the table row.
+fn row_flags(row: &DetailRow<'_>) -> String {
+    let record = row.record;
+    let mut parts: Vec<String> = row.excluded.iter().map(|r| r.to_string()).collect();
+    if row.excluded.is_none() && record.data_validity_comment.is_some() {
+        parts.push("ChEMBL data-validity warning".to_string());
+    }
+    if record.potential_duplicate {
+        parts.push("possible duplicate".to_string());
+    }
+    if let Some(variant) = &record.assay_variant_mutation {
+        parts.push(format!("mutant {variant}"));
+    }
+    parts.join(" · ")
+}
+
+/// Everything ChEMBL says about the selected record.
+fn record_note(row: &DetailRow<'_>) -> String {
+    let record = row.record;
+    let mut parts = vec![match row.excluded {
+        None => "Counted in the median".to_string(),
+        Some(reason) => format!("Left out of the median: {reason}"),
+    }];
+    if let Some(comment) = &record.data_validity_comment {
+        parts.push(format!("ChEMBL warning: {comment}"));
+    }
+    if record.potential_duplicate {
+        parts.push("ChEMBL marks it a possible duplicate".to_string());
+    }
+    if let Some(variant) = &record.assay_variant_mutation {
+        parts.push(format!("mutant {variant}"));
+    }
+    if let Some(text) = &record.text_value {
+        parts.push(format!("text value: {text}"));
+    }
+    if let Some(comment) = &record.activity_comment {
+        parts.push(format!("comment: {comment}"));
+    }
+    if let Some(document) = &record.document_chembl_id {
+        parts.push(format!("document {document}"));
+    }
+    parts.join(" · ")
+}
+
+// ---------------------------------------------------------------- filters
+
+fn draw_filters(frame: &mut Frame, area: Rect, explorer: &mut Explorer) {
+    let mut lines: Vec<ListItem> = Vec::new();
+    let mut selected_line = 0;
+    let mut heading = "";
+    for (index, (item, count)) in explorer.items.iter().enumerate() {
+        let (section, label, radio) = describe(item);
+        if section != heading {
+            heading = section;
+            lines.push(ListItem::new(Line::from(section).bold()));
+        }
+        if explorer.menu.selected() == Some(index) {
+            selected_line = lines.len();
+        }
+        let mark = match (radio, explorer.is_on(item)) {
+            (true, true) => "(•)",
+            (true, false) => "( )",
+            (false, true) => "[x]",
+            (false, false) => "[ ]",
+        };
+        lines.push(ListItem::new(format!("{mark} {label} ({count})")));
+    }
+
+    let height = (lines.len() as u16 + 4).min(area.height.saturating_sub(2));
+    let popup = area.centered(Constraint::Length(64), Constraint::Length(height));
+    let block = Block::bordered()
+        .title(" Filters · (records) ")
+        .title_bottom(" ↑↓ move · Space change · r reset · Esc close ");
+    let inner = block.inner(popup);
+    frame.render_widget(Clear, popup);
+    frame.render_widget(block, popup);
+
+    let [list_area, message_area] =
+        Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+    explorer.page = usize::from(list_area.height).max(1);
+
+    let mut state = ListState::default()
+        .with_selected(Some(selected_line))
+        .with_offset(explorer.menu.offset());
+    let list = List::new(lines)
+        .highlight_style(SELECTED)
+        .highlight_symbol("▶ ")
+        .scroll_padding(1);
+    frame.render_stateful_widget(list, list_area, &mut state);
+    *explorer.menu.offset_mut() = state.offset();
+
+    if let Some(message) = explorer.message {
+        frame.render_widget(Line::from(message).style(WARNING), message_area);
+    }
+}
+
+/// Section, label, and whether it is one choice out of several.
+fn describe(item: &FilterItem) -> (&'static str, String, bool) {
+    match item {
+        FilterItem::ActivityType(name) => ("Measurement type", name.clone(), false),
+        FilterItem::AssayType(kind) => ("Assay type", kind.to_string(), false),
+        FilterItem::Censored(policy) => (
+            "Bounds ('>' and '<')",
+            match policy {
+                CensoredPolicy::Flag => "flag them, never average them",
+                CensoredPolicy::Drop => "drop them",
+                CensoredPolicy::Only => "show only these",
+            }
+            .to_string(),
+            true,
+        ),
+        FilterItem::ValidityFlagged => (
+            "Questionable records",
+            "count records with a ChEMBL warning in medians".to_string(),
+            false,
+        ),
+        FilterItem::Duplicates => (
+            "Questionable records",
+            "drop possible duplicates".to_string(),
+            false,
+        ),
+        FilterItem::Organism(name) => (
+            "Organism",
+            name.clone().unwrap_or_else(|| "all".to_string()),
+            true,
+        ),
+    }
+}
+
+// ---------------------------------------------------------------- help
+
+const HELP: &[&str] = &[
+    "# Keys",
+    "↑ ↓ or j k        move",
+    "PgUp PgDn         move a page",
+    "g G or Home End   first or last row",
+    "Enter             records behind the selected row",
+    "Esc               go back, or clear the search",
+    "/                 search by target name or ChEMBL ID",
+    "f                 filters",
+    "s                 change the sort order",
+    "r                 reset filters and search",
+    "?                 open or close this help",
+    "q                 quit",
+    "",
+    "# Reading a row",
+    "Each row is one target, assay type, measurement type and unit. These are never mixed.",
+    "MEDIAN summarises N separate exact values. It is not itself a measurement.",
+    "IQR is the middle half of those values, and RANGE is the lowest to the highest.",
+    "Assay types: B binding, F functional, A ADMET, T toxicity, P physicochemical, U unassigned.",
+    "",
+    "# Flags",
+    ">n   records giving only a bound, such as > 10000 (never averaged)",
+    "∅n   records without a value (counted, never estimated)",
+    "?n   records without a usable relation (left out of the median)",
+    "!n   records with a ChEMBL data-validity warning (left out unless you include them)",
+    "×n   possible duplicates (counted unless you drop them)",
+    "mut: mutant forms of the target used in the assays",
+];
+
+fn draw_help(frame: &mut Frame, area: Rect, explorer: &mut Explorer) {
+    let popup = area.centered(
+        Constraint::Length(area.width.saturating_sub(4).min(92)),
+        Constraint::Length(area.height.saturating_sub(2)),
+    );
+    let block = Block::bordered()
+        .title(" Help ")
+        .title_bottom(" ↑↓ scroll · Esc close ");
+    let inner = block.inner(popup);
+
+    let mut text: Vec<String> = HELP.iter().map(|line| line.to_string()).collect();
+    text.push(String::new());
+    text.push("# About this data".to_string());
+    if explorer.loaded.warnings.is_empty() {
+        text.push("No warnings about how these records were loaded.".to_string());
+    }
+    text.extend(explorer.loaded.warnings.iter().map(|w| format!("! {w}")));
+    text.push(format!(
+        "Data from ChEMBL ({}), {LICENSE_NAME}, {LICENSE_URL}",
+        explorer
+            .loaded
+            .provenance
+            .chembl_release
+            .as_deref()
+            .unwrap_or("release not reported")
+    ));
+    text.push("Please cite:".to_string());
+    for citation in [CITATION_PRIMARY, CITATION_DATABASE, CITATION_WEB_SERVICES] {
+        text.push(format!("- {citation}"));
+    }
+
+    // Wrapped here rather than by the widget, so the end is known and
+    // scrolling can stop there.
+    let lines: Vec<Line> = text
+        .iter()
+        .flat_map(|line| match line.strip_prefix("# ") {
+            Some(heading) => vec![Line::from(heading.to_string()).bold()],
+            None => wrap_text(line, usize::from(inner.width))
+                .into_iter()
+                .map(Line::from)
+                .collect(),
+        })
+        .collect();
+
+    let page = usize::from(inner.height).max(1);
+    explorer.page = page;
+    explorer.help_scroll = explorer.help_scroll.min(lines.len().saturating_sub(page));
+    let shown: Vec<Line> = lines
+        .into_iter()
+        .skip(explorer.help_scroll)
+        .take(page)
+        .collect();
+
+    frame.render_widget(Clear, popup);
+    frame.render_widget(Paragraph::new(shown).block(block), popup);
+}
+
+// ---------------------------------------------------------------- text
+
+fn right(text: &str) -> Cell<'static> {
+    Cell::from(Text::from(text.to_string()).right_aligned())
+}
+
+/// Width of a column: its widest cell or its title, up to `cap`.
+fn widest(
+    cells: &[GroupCells],
+    title: &str,
+    cap: usize,
+    of: impl Fn(&GroupCells) -> &String,
+) -> usize {
+    cells
+        .iter()
+        .map(|c| of(c).chars().count())
+        .max()
+        .unwrap_or(0)
+        .min(cap)
+        .max(title.chars().count())
+}
+
+fn key_lines(keys: &[&str], width: usize) -> Vec<Line<'static>> {
+    let keys: Vec<String> = keys.iter().map(|key| key.to_string()).collect();
+    wrap_parts(&keys, " · ", width)
+        .into_iter()
+        .map(|line| Line::from(line).dim())
+        .collect()
+}
+
+/// Shorten by cutting the middle: ChEMBL target names often differ only at
+/// the end, as in "Adenosine receptor A1" and "Adenosine receptor A2a".
+fn truncate_middle(text: &str, width: usize) -> String {
+    let length = text.chars().count();
+    if length <= width {
+        return text.to_string();
+    }
+    if width < 5 {
+        return truncate(text, width);
+    }
+    let tail = (width - 1) / 2;
+    let head = width - 1 - tail;
+    let start: String = text.chars().take(head).collect();
+    let end: String = text.chars().skip(length - tail).collect();
+    format!("{start}…{end}")
+}
+
+/// Join parts into as few lines as fit, breaking only between parts.
+fn wrap_parts(parts: &[String], separator: &str, width: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for part in parts {
+        match lines.last_mut() {
+            Some(line)
+                if line.chars().count() + separator.chars().count() + part.chars().count()
+                    <= width =>
+            {
+                line.push_str(separator);
+                line.push_str(part);
+            }
+            _ => lines.push(part.clone()),
+        }
+    }
+    lines
+}
+
+/// Wrap at spaces. Lines that already fit keep their own spacing.
+fn wrap_text(text: &str, width: usize) -> Vec<String> {
+    if text.chars().count() <= width {
+        return vec![text.to_string()];
+    }
+    let words: Vec<String> = text.split_whitespace().map(str::to_string).collect();
+    wrap_parts(&words, " ", width)
+}

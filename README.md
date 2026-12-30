@@ -22,6 +22,7 @@ This installs the `chembl` command.
 
 ```bash
 chembl caffeine              # look up a compound
+chembl tui caffeine          # explore the results interactively
 chembl caffeine --offline    # answer from the cache only
 chembl caffeine --json       # machine-readable output
 chembl status                # check ChEMBL is reachable
@@ -36,6 +37,9 @@ chembl caffeine --organism "Homo sapiens" --assay-type B --activity-type Ki
 
 Large compounds can take over a minute on the first run. See `chembl --help`
 for every option.
+
+In the interactive view, press `Enter` to see the records behind a row, `/` to
+search, `f` to filter, `s` to sort, `?` for help and `q` to quit.
 
 The cache lives at `~/.cache/chembl-terminal/chembl.sqlite3`. Set
 `CHEMBL_TERMINAL_CACHE` or pass `--cache-path` to move it.

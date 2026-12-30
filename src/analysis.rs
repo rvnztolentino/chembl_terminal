@@ -260,6 +260,27 @@ impl Analysis {
     }
 }
 
+/// Why a record is left out of its group's summary, or `None` when it is in.
+///
+/// The summary itself is built with this function, so what a UI says about a
+/// record cannot drift from what was calculated.
+pub fn exclusion_reason(record: &ActivityRecord, filters: &Filters) -> Option<&'static str> {
+    if record.value.is_none() {
+        return Some("no value recorded");
+    }
+    match &record.relation {
+        Relation::Exact => {}
+        relation if relation.is_censored() => return Some("a bound, not an exact value"),
+        Relation::Approximate => return Some("approximate value"),
+        Relation::Unknown => return Some("no relation recorded"),
+        _ => return Some("unrecognised relation"),
+    }
+    if record.data_validity_comment.is_some() && !filters.include_validity_flagged {
+        return Some("ChEMBL data-validity warning");
+    }
+    None
+}
+
 /// Apply `filters` to `records`, then group and summarise what is left.
 pub fn analyse(records: &[ActivityRecord], filters: &Filters) -> Analysis {
     let mut counts = RecordCounts {
@@ -391,9 +412,9 @@ fn build_group(key: GroupKey, records: &[&ActivityRecord], filters: &Filters) ->
         match &record.relation {
             Relation::Exact => {
                 n_exact += 1;
-                let summarisable =
-                    filters.include_validity_flagged || record.data_validity_comment.is_none();
-                if summarisable && let Some(value) = record.value {
+                if exclusion_reason(record, filters).is_none()
+                    && let Some(value) = record.value
+                {
                     exact_values.push(value);
                 }
             }

@@ -354,3 +354,15 @@ fn no_arguments_prints_help_and_a_usage_code() {
     assert_eq!(output.status.code(), Some(64));
     assert!(stdout(&output).contains("Usage"), "{}", stdout(&output));
 }
+
+#[test]
+fn the_interactive_explorer_refuses_to_run_without_a_terminal() {
+    let output = run(&["tui", "imatinib", "--offline"]);
+    assert_eq!(output.status.code(), Some(64), "{}", stderr(&output));
+    assert!(output.stdout.is_empty());
+    assert!(
+        stderr(&output).contains("needs an interactive terminal"),
+        "{}",
+        stderr(&output)
+    );
+}

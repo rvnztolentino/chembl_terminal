@@ -9,16 +9,17 @@ use std::process::ExitCode;
 use clap::{CommandFactory, Parser};
 
 use chembl_api::{ChemblClient, ClientConfig};
-use chembl_terminal::app::{AppError, run_compound};
+use chembl_terminal::analysis::Filters;
+use chembl_terminal::app::{AppError, load_compound, run_compound};
 use chembl_terminal::cache::{Cache, CacheError, default_cache_path};
-use chembl_terminal::ui::{json, text};
+use chembl_terminal::ui::{json, text, tui};
 use chembl_terminal::util::{format_age, format_utc, now_unix};
 use chembl_terminal::{
     ATTRIBUTION_NOTE, CITATION_DATABASE, CITATION_PRIMARY, CITATION_WEB_SERVICES, LICENSE_NAME,
     LICENSE_URL, user_agent,
 };
 
-use cli::{CacheAction, Cli, Command};
+use cli::{CacheAction, Cli, Command, SourceArgs};
 
 /// Exit codes, so scripts can tell the failures apart.
 mod exit {
@@ -34,6 +35,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
 
     let result = match &cli.command {
+        Some(Command::Tui { query, source }) => run_tui(query, source),
         Some(Command::Cache { action, cache_path }) => {
             run_cache_command(action, cache_path.clone())
         }
@@ -93,31 +95,7 @@ fn run_query(cli: &Cli) -> Result<(), Failure> {
         .to_run_options()
         .map_err(|message| Failure::new(message, exit::USAGE))?;
 
-    // The cache, unless the user turned it off.
-    let mut cache = if options.no_cache {
-        None
-    } else {
-        let path: PathBuf = match cli.compound.cache_path.clone() {
-            Some(path) => path,
-            None => default_cache_path()?,
-        };
-        Some(Cache::open(&path)?)
-    };
-
-    // The client, unless the run is offline.
-    let mut client = if options.offline {
-        None
-    } else {
-        let config = ClientConfig {
-            base_url: cli.compound.api_base.clone(),
-            max_retries: cli.compound.max_retries,
-            ..ClientConfig::new(user_agent())
-        };
-        Some(
-            ChemblClient::new(config)
-                .map_err(|error| Failure::new(error.to_string(), exit::USAGE))?,
-        )
-    };
+    let (mut client, mut cache) = open_sources(&cli.compound.source)?;
 
     let quiet = cli.compound.quiet || cli.compound.json;
     let show_progress = !quiet && std::io::stderr().is_terminal();
@@ -143,6 +121,59 @@ fn run_query(cli: &Cli) -> Result<(), Failure> {
         return Ok(());
     }
     Ok(())
+}
+
+fn run_tui(query: &str, source: &SourceArgs) -> Result<(), Failure> {
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        return Err(
+            Failure::new("`chembl tui` needs an interactive terminal", exit::USAGE)
+                .with_hint("for output you can pipe, leave out `tui` or add --json"),
+        );
+    }
+    let filters = Filters::default();
+    let options = source
+        .to_run_options(filters.clone())
+        .map_err(|message| Failure::new(message, exit::USAGE))?;
+    let (mut client, mut cache) = open_sources(source)?;
+
+    let term = query.to_string();
+    let outcome = tui::run(query, filters, move |progress| {
+        load_compound(&term, &options, client.as_mut(), cache.as_mut(), progress)
+    })
+    .map_err(|error| Failure::new(format!("the terminal UI failed: {error}"), exit::FAILED))?;
+
+    match outcome {
+        tui::Outcome::Quit => Ok(()),
+        tui::Outcome::LoadFailed(error) => Err(app_failure(error)),
+    }
+}
+
+/// The client, unless the run is offline, and the cache, unless turned off.
+fn open_sources(source: &SourceArgs) -> Result<(Option<ChemblClient>, Option<Cache>), Failure> {
+    let cache = if source.no_cache {
+        None
+    } else {
+        let path: PathBuf = match source.cache_path.clone() {
+            Some(path) => path,
+            None => default_cache_path()?,
+        };
+        Some(Cache::open(&path)?)
+    };
+
+    let client = if source.offline {
+        None
+    } else {
+        let config = ClientConfig {
+            base_url: source.api_base.clone(),
+            max_retries: source.max_retries,
+            ..ClientConfig::new(user_agent())
+        };
+        Some(
+            ChemblClient::new(config)
+                .map_err(|error| Failure::new(error.to_string(), exit::USAGE))?,
+        )
+    };
+    Ok((client, cache))
 }
 
 fn app_failure(error: AppError) -> Failure {

@@ -1,11 +1,12 @@
 //! Presentation. Consumes the plain types from [`chembl_api`],
 //! [`crate::analysis`] and [`crate::app`]; never performs I/O against ChEMBL.
 //!
-//! `text` is the renderer used by the CLI today. A ratatui front end can be
-//! added beside it without the API layer learning that it exists.
+//! `text` and `json` print a finished report; `tui` is the interactive
+//! explorer.
 
 pub mod json;
 pub mod text;
+pub mod tui;
 
 /// Rendering choices that do not change the numbers.
 #[derive(Debug, Clone)]

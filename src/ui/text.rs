@@ -292,7 +292,8 @@ fn render_groups(out: &mut String, report: &Report, options: &RenderOptions) {
     );
 }
 
-fn flags(group: &ActivityGroup) -> String {
+/// The compact FLAGS column, shared with the interactive explorer.
+pub(crate) fn flags(group: &ActivityGroup) -> String {
     let mut parts: Vec<String> = Vec::new();
     if group.n_censored > 0 {
         parts.push(format!(">{}", group.n_censored));

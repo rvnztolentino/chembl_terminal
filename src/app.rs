@@ -9,10 +9,9 @@ use thiserror::Error;
 use crate::analysis::{Analysis, Filters, analyse};
 use crate::cache::{Cache, CacheError, FetchStamp};
 use crate::util::now_unix;
-use chembl_api::Compound;
 use chembl_api::{
-    ActivityFetch, ActivityQuery, ApiError, ChemblClient, SkipReason, looks_like_chembl_id,
-    normalise_chembl_id,
+    ActivityFetch, ActivityQuery, ActivityRecord, ApiError, ChemblClient, Compound, SkipReason,
+    looks_like_chembl_id, normalise_chembl_id,
 };
 
 #[derive(Debug, Error)]
@@ -107,6 +106,41 @@ pub struct Report {
     pub warnings: Vec<String>,
 }
 
+/// Everything known about a compound before any filter is applied.
+///
+/// The records stay in memory, so changing a filter means calling
+/// [`analyse`] again rather than asking ChEMBL again.
+#[derive(Debug, Clone)]
+pub struct Loaded {
+    pub query: String,
+    pub compound: Compound,
+    /// Other compounds that matched the same search term.
+    pub other_matches: Vec<Compound>,
+    /// The molecule whose activities were read (a salt's parent, if any).
+    pub activity_molecule_chembl_id: String,
+    pub records: Vec<ActivityRecord>,
+    pub fetch: FetchInfo,
+    pub provenance: Provenance,
+    /// Things the user must know about these records.
+    pub warnings: Vec<String>,
+}
+
+impl Loaded {
+    /// Filter and summarise the records into a finished report.
+    pub fn into_report(self, filters: &Filters) -> Report {
+        Report {
+            analysis: analyse(&self.records, filters),
+            query: self.query,
+            compound: self.compound,
+            other_matches: self.other_matches,
+            activity_molecule_chembl_id: self.activity_molecule_chembl_id,
+            fetch: self.fetch,
+            provenance: self.provenance,
+            warnings: self.warnings,
+        }
+    }
+}
+
 /// How the run should treat the cache and the network.
 #[derive(Debug, Clone)]
 pub struct RunOptions {
@@ -141,8 +175,22 @@ pub fn run_compound(
     options: &RunOptions,
     client: Option<&mut ChemblClient>,
     cache: Option<&mut Cache>,
-    mut progress: impl FnMut(&str),
+    progress: impl FnMut(&str),
 ) -> Result<Report, AppError> {
+    load_compound(query, options, client, cache, progress)
+        .map(|loaded| loaded.into_report(&options.filters))
+}
+
+/// Resolve `query` and read its records, using cache and network per
+/// `options`. Of the filters, only the measurement types matter here: they
+/// decide what is asked of ChEMBL. Nothing is filtered out yet.
+pub fn load_compound(
+    query: &str,
+    options: &RunOptions,
+    client: Option<&mut ChemblClient>,
+    cache: Option<&mut Cache>,
+    mut progress: impl FnMut(&str),
+) -> Result<Loaded, AppError> {
     let query = query.trim();
     if query.is_empty() {
         return Err(AppError::CompoundNotFound(String::new()));
@@ -325,14 +373,12 @@ pub fn run_compound(
         ));
     }
 
-    let analysis = analyse(&records, &options.filters);
-
-    Ok(Report {
+    Ok(Loaded {
         query: query.to_string(),
         compound,
         other_matches,
         activity_molecule_chembl_id: activity_molecule_id,
-        analysis,
+        records,
         fetch,
         provenance: Provenance {
             source: provenance_source,
@@ -537,7 +583,6 @@ pub fn skip_reason_label(reason: SkipReason) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chembl_api::ActivityRecord;
     use chembl_api::{AssayType, CompoundProperties, Relation, TargetRef};
 
     fn compound() -> Compound {
@@ -707,5 +752,43 @@ mod tests {
             matches!(err, AppError::OfflineNoActivities { .. }),
             "got {err:?}"
         );
+    }
+
+    #[test]
+    fn filters_can_change_without_loading_again() {
+        let mut cache = Cache::open_in_memory().expect("cache");
+        let options = RunOptions {
+            offline: true,
+            ..RunOptions::default()
+        };
+        let query = ActivityQuery {
+            standard_types: options.filters.activity_types.clone(),
+            max_records: options.max_records,
+        };
+        let mut bound = record(2);
+        bound.relation = Relation::Greater;
+        cache.put_compound(&compound(), None).expect("compound");
+        cache
+            .put_activities(
+                "CHEMBL941",
+                &query,
+                &[record(1), bound],
+                Some(2),
+                true,
+                None,
+            )
+            .expect("activities");
+
+        let loaded =
+            load_compound("CHEMBL941", &options, None, Some(&mut cache), |_| {}).expect("loaded");
+        drop(cache);
+
+        let dropped = Filters {
+            censored: crate::analysis::CensoredPolicy::Drop,
+            ..Filters::default()
+        };
+        assert_eq!(analyse(&loaded.records, &Filters::default()).counts.kept, 2);
+        assert_eq!(analyse(&loaded.records, &dropped).counts.kept, 1);
+        assert_eq!(loaded.into_report(&dropped).analysis.counts.kept, 1);
     }
 }
