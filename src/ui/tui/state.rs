@@ -596,12 +596,7 @@ fn compare_optional(a: Option<f64>, b: Option<f64>) -> Ordering {
 /// Every switch the menu offers, counted over the records of the requested
 /// measurement types.
 fn filter_items(records: &[ActivityRecord], filters: &Filters) -> Vec<(FilterItem, usize)> {
-    let asked_for = |record: &&ActivityRecord| {
-        filters
-            .activity_types
-            .iter()
-            .any(|t| t.eq_ignore_ascii_case(&record.standard_type))
-    };
+    let asked_for = |record: &&ActivityRecord| filters.keeps_activity_type(&record.standard_type);
     let records: Vec<&ActivityRecord> = records.iter().filter(asked_for).collect();
     let count = |test: &dyn Fn(&ActivityRecord) -> bool| records.iter().filter(|r| test(r)).count();
 
@@ -609,7 +604,7 @@ fn filter_items(records: &[ActivityRecord], filters: &Filters) -> Vec<(FilterIte
     for name in &filters.activity_types {
         items.push((
             FilterItem::ActivityType(canonical_activity_type(name)),
-            count(&|r| r.standard_type.eq_ignore_ascii_case(name)),
+            count(&|r| r.standard_type == canonical_activity_type(name)),
         ));
     }
 

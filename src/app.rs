@@ -1,6 +1,7 @@
 //! Orchestration: resolve a compound, get its activities from the cache or
 //! the network, and hand a plain report to the UI layer.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use serde::Serialize;
@@ -108,7 +109,8 @@ pub struct Report {
     pub compound: Compound,
     /// Other compounds that matched the same search term.
     pub other_matches: Vec<Compound>,
-    /// The molecule whose activities were read (a salt's parent, if any).
+    /// The ID the activities were queried by (a salt's parent, if any); the
+    /// records cover all of its forms.
     pub activity_molecule_chembl_id: String,
     pub analysis: Analysis,
     pub fetch: FetchInfo,
@@ -127,7 +129,8 @@ pub struct Loaded {
     pub compound: Compound,
     /// Other compounds that matched the same search term.
     pub other_matches: Vec<Compound>,
-    /// The molecule whose activities were read (a salt's parent, if any).
+    /// The ID the activities were queried by (a salt's parent, if any); the
+    /// records cover all of its forms.
     pub activity_molecule_chembl_id: String,
     pub records: Vec<ActivityRecord>,
     pub fetch: FetchInfo,
@@ -494,8 +497,8 @@ pub fn load_compound(
 
     if activity_molecule_id != compound.chembl_id {
         warnings.push(format!(
-            "{} is a salt or mixture; its activities are recorded against the parent {}.",
-            compound.chembl_id, activity_molecule_id
+            "{} is a salt or other form of {}; the records below cover every form of {}.",
+            compound.chembl_id, activity_molecule_id, activity_molecule_id
         ));
     }
 
@@ -504,19 +507,18 @@ pub fn load_compound(
         Some(cache) => cache.covering_stamp(&activity_molecule_id, &activity_query)?,
         None => None,
     };
-    if let Some((type_set, _)) = &covering
-        && *type_set != activity_query.type_set_key()
-    {
-        warnings.push(format!(
+    let wider_fetch = covering
+        .as_ref()
+        .filter(|(type_set, _)| *type_set != activity_query.type_set_key())
+        .map(|(type_set, _)| format!(
             "Cached records come from a wider fetch ({type_set}); the measurement types not asked for are filtered out below and counted."
         ));
-    }
     let stamp = covering.map(|(_, stamp)| stamp);
 
     let use_cache = !options.refresh
-        && stamp
-            .as_ref()
-            .is_some_and(|s| options.offline || s.is_fresh(options.max_age));
+        && stamp.as_ref().is_some_and(|s| {
+            options.offline || (s.is_fresh(options.max_age) && s.holds_enough(options.max_records))
+        });
 
     let (records, fetch, provenance_source, fetched_at, release) = if use_cache {
         let stamp = stamp.clone().unwrap_or_else(|| FetchStamp {
@@ -630,6 +632,10 @@ pub fn load_compound(
         }
     };
 
+    if provenance_source != DataSource::Network {
+        warnings.extend(wider_fetch);
+    }
+    warnings.extend(form_warnings(&compound.chembl_id, &records));
     if fetch.truncated {
         warnings.push(format!(
             "Only the first {} of {} record(s) were read (--max-records); every summary below is computed from part of the data.",
@@ -668,6 +674,36 @@ pub fn load_compound(
     })
 }
 
+/// How many records were measured on another form of the compound, such as a
+/// salt, and on which ones. The summaries pool all forms, so this is said.
+fn form_warnings(chembl_id: &str, records: &[ActivityRecord]) -> Vec<String> {
+    let mut forms: BTreeMap<&str, usize> = BTreeMap::new();
+    for record in records {
+        if record.molecule_chembl_id != chembl_id {
+            *forms.entry(&record.molecule_chembl_id).or_default() += 1;
+        }
+    }
+    let mut warnings = Vec::new();
+    if let Some(unnamed) = forms.remove("") {
+        warnings.push(format!(
+            "{unnamed} record(s) do not say which form of the compound was tested."
+        ));
+    }
+    if forms.is_empty() {
+        return warnings;
+    }
+    let mut forms: Vec<(&str, usize)> = forms.into_iter().collect();
+    forms.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let total: usize = forms.iter().map(|(_, n)| n).sum();
+    let listed: Vec<String> = forms.iter().map(|(id, n)| format!("{id} ({n})")).collect();
+    warnings.push(format!(
+        "{total} of the {} record(s) read were measured on other forms of {chembl_id}, and are pooled with it: {}.",
+        records.len(),
+        listed.join(", ")
+    ));
+    warnings
+}
+
 struct Resolved {
     compound: Compound,
     other_matches: Vec<Compound>,
@@ -691,7 +727,7 @@ fn resolve_compound(
             .map(|c| c.get_compound(&id))
             .transpose()?
             .flatten()
-            && (options.offline || !options.refresh)
+            && (options.offline || (!options.refresh && cached.is_fresh(options.max_age)))
         {
             return Ok(Resolved {
                 compound: cached.compound,
@@ -747,21 +783,13 @@ fn resolve_compound(
     // a cached compound matches it.
     if !options.refresh
         && let Some(cache) = cache.as_deref()
+        && let Some(cached) = cache.find_by_name(query)?
+        && (options.offline || cached.is_fresh(options.max_age))
     {
-        let cached = match cache.resolve_alias(query)? {
-            Some(id) => cache.get_compound(&id)?,
-            None => None,
-        };
-        let cached = match cached {
-            Some(cached) => Some(cached),
-            None => cache.find_by_pref_name(query)?,
-        };
-        if let Some(cached) = cached {
-            return Ok(Resolved {
-                compound: cached.compound,
-                other_matches: Vec::new(),
-            });
-        }
+        return Ok(Resolved {
+            compound: cached.compound,
+            other_matches: Vec::new(),
+        });
     }
 
     if options.offline {
@@ -778,10 +806,7 @@ fn resolve_compound(
         Ok(matches) => matches,
         Err(err) => {
             let cached = match cache.as_deref() {
-                Some(cache) => match cache.resolve_alias(query)? {
-                    Some(id) => cache.get_compound(&id)?,
-                    None => None,
-                },
+                Some(cache) => cache.find_by_name(query)?,
                 None => None,
             };
             match (cached, err.is_retryable()) {

@@ -6,7 +6,10 @@ mod support;
 use std::time::Duration;
 
 use chembl_api::{ActivityQuery, ApiError, ChemblClient, ClientConfig};
-use support::{Reply, TestServer, activity_page, fixture, fixture_activity_count, fixture_reply};
+use support::{
+    Reply, TestServer, activity_as, activity_page, filtering_reply, fixture,
+    fixture_activity_count, fixture_reply,
+};
 
 fn fast_client(base_url: String) -> ChemblClient {
     ChemblClient::new(ClientConfig {
@@ -196,6 +199,67 @@ fn paging_walks_every_page_and_de_duplicates() {
         .filter(|r| r.target.contains("/activity.json"))
         .count();
     assert!(pages >= 3, "the walk must follow every page, saw {pages}");
+}
+
+#[test]
+fn a_miscased_known_type_reaches_chembl_in_its_own_spelling() {
+    let server = TestServer::start_with_fixtures();
+    let mut client = fast_client(server.base_url());
+    let query = ActivityQuery {
+        standard_types: vec!["ki".into(), "ratio".into()],
+        max_records: 5_000,
+    };
+    client
+        .activities("CHEMBL941", &query, |_, _| {})
+        .expect("activities");
+    let target = &server.requests()[0].target;
+    assert!(
+        target.contains("standard_type__in=Ki%2Cratio&"),
+        "known types are corrected, others sent as typed: {target}"
+    );
+}
+
+#[test]
+fn every_form_of_a_compound_is_fetched_and_keeps_its_own_id() {
+    let records = vec![
+        activity_as(1, "CHEMBL941", Some("CHEMBL941"), "IC50"),
+        activity_as(2, "CHEMBL1642", Some("CHEMBL941"), "IC50"),
+    ];
+    let server = TestServer::start(move |target, _| filtering_reply(target, &records));
+    let mut client = fast_client(server.base_url());
+    let mut forms = |id: &str| -> Vec<String> {
+        client
+            .activities(id, &query(), |_, _| {})
+            .expect("activities")
+            .records
+            .into_iter()
+            .map(|r| r.molecule_chembl_id)
+            .collect()
+    };
+    assert_eq!(forms("CHEMBL941"), ["CHEMBL941", "CHEMBL1642"]);
+    // A salt is nobody's parent: its own records are still found.
+    assert_eq!(forms("CHEMBL1642"), ["CHEMBL1642"]);
+}
+
+#[test]
+fn records_without_a_parent_are_still_found_and_paged() {
+    let records: Vec<_> = (1..=5)
+        .map(|id| activity_as(id, "CHEMBL7022", None, "IC50"))
+        .collect();
+    let server = TestServer::start(move |target, _| filtering_reply(target, &records));
+    let mut client = ChemblClient::new(ClientConfig {
+        base_url: server.base_url(),
+        min_request_interval: Duration::from_millis(1),
+        page_size: 2,
+        ..ClientConfig::default()
+    })
+    .expect("client");
+    let fetched = client
+        .activities("CHEMBL7022", &query(), |_, _| {})
+        .expect("activities");
+    assert_eq!(fetched.records.len(), 5);
+    assert_eq!(fetched.total_count, Some(5));
+    assert!(!fetched.truncated);
 }
 
 #[test]

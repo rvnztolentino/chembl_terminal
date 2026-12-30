@@ -7,8 +7,9 @@ use crate::{
     ATTRIBUTION_NOTE, CITATION_DATABASE, CITATION_WEB_SERVICES, LICENSE_NAME, LICENSE_URL,
 };
 
-/// Bumped when the shape of the JSON changes in a breaking way.
-pub const SCHEMA_VERSION: u32 = 2;
+/// Bumped when the JSON changes in a breaking way. Version 3 spells
+/// `key.standard_type` as ChEMBL does (`Ki`, not `KI`).
+pub const SCHEMA_VERSION: u32 = 3;
 
 #[derive(Debug, Serialize)]
 struct Attribution {

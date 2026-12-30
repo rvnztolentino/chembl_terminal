@@ -290,3 +290,72 @@ pub fn fixture_activity_count() -> usize {
         serde_json::from_str(&fixture("activity_CHEMBL941_page.json")).expect("fixture parses");
     page["activities"].as_array().map(Vec::len).unwrap_or(0)
 }
+
+/// A captured record with its identity changed, for tests that need forms,
+/// types or IDs the page fixture does not hold. The measurement itself stays
+/// as ChEMBL sent it.
+pub fn activity_as(
+    activity_id: i64,
+    molecule: &str,
+    parent: Option<&str>,
+    standard_type: &str,
+) -> serde_json::Value {
+    let page: serde_json::Value =
+        serde_json::from_str(&fixture("activity_CHEMBL941_page.json")).expect("fixture parses");
+    let mut record = page["activities"][0].clone();
+    record["activity_id"] = serde_json::json!(activity_id);
+    record["molecule_chembl_id"] = serde_json::json!(molecule);
+    record["parent_molecule_chembl_id"] = serde_json::json!(parent);
+    record["standard_type"] = serde_json::json!(standard_type);
+    record
+}
+
+/// Answer an `/activity.json` request from `records` the way ChEMBL does:
+/// IDs and `standard_type` match exactly, case included, and the rows are
+/// paged. Any other request gets the saved fixtures.
+pub fn filtering_reply(target: &str, records: &[serde_json::Value]) -> Reply {
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    if !path.ends_with("/activity.json") {
+        return fixture_reply(target);
+    }
+    let param = |name: &str| -> Option<String> {
+        query.split('&').find_map(|part| {
+            let (key, value) = part.split_once('=')?;
+            (key == name).then(|| value.replace("%2C", ",").replace("%20", " "))
+        })
+    };
+    let matches = |record: &serde_json::Value, field: &str| {
+        param(field).is_none_or(|wanted| record[field].as_str() == Some(wanted.as_str()))
+    };
+    let types = param("standard_type__in");
+    let found: Vec<&serde_json::Value> = records
+        .iter()
+        .filter(|r| matches(r, "molecule_chembl_id") && matches(r, "parent_molecule_chembl_id"))
+        .filter(|r| {
+            types.as_deref().is_none_or(|types| {
+                types
+                    .split(',')
+                    .any(|t| r["standard_type"].as_str() == Some(t))
+            })
+        })
+        .collect();
+
+    let number = |name: &str| param(name).and_then(|value| value.parse::<usize>().ok());
+    let offset = number("offset").unwrap_or(0);
+    let limit = number("limit").unwrap_or(1000);
+    let page: Vec<&serde_json::Value> = found.iter().skip(offset).take(limit).copied().collect();
+    let next = (offset + page.len() < found.len()).then_some("/next");
+    Reply::json(
+        serde_json::json!({
+            "activities": page,
+            "page_meta": {
+                "limit": limit,
+                "offset": offset,
+                "previous": serde_json::Value::Null,
+                "next": next,
+                "total_count": found.len(),
+            },
+        })
+        .to_string(),
+    )
+}

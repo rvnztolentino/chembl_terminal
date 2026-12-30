@@ -20,7 +20,7 @@ use chembl_api::{
 };
 
 /// Bumped whenever the table layout changes; an older file is rebuilt.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 #[derive(Debug, Error)]
 pub enum CacheError {
@@ -54,6 +54,13 @@ impl FetchStamp {
         (now_unix() - self.fetched_at).max(0)
     }
 
+    /// Whether this fetch answers a request for up to `max_records`: it is
+    /// complete, or it was cut short no earlier than the request would be.
+    pub fn holds_enough(&self, max_records: usize) -> bool {
+        self.complete
+            || usize::try_from(self.stored_records).is_ok_and(|stored| stored >= max_records)
+    }
+
     pub fn is_fresh(&self, max_age: Duration) -> bool {
         self.age_seconds() <= max_age.as_secs() as i64
     }
@@ -65,6 +72,12 @@ pub struct CachedCompound {
     pub compound: Compound,
     pub fetched_at: i64,
     pub chembl_release: Option<String>,
+}
+
+impl CachedCompound {
+    pub fn is_fresh(&self, max_age: Duration) -> bool {
+        now_unix() - self.fetched_at <= max_age.as_secs() as i64
+    }
 }
 
 /// The on-disk cache.
@@ -154,7 +167,8 @@ impl Cache {
                  fetched_at INTEGER NOT NULL
              );
              CREATE TABLE IF NOT EXISTS activity (
-                 activity_id               INTEGER PRIMARY KEY,
+                 queried_chembl_id         TEXT NOT NULL,
+                 activity_id               INTEGER NOT NULL,
                  molecule_chembl_id        TEXT NOT NULL,
                  parent_molecule_chembl_id TEXT,
                  assay_chembl_id           TEXT,
@@ -176,10 +190,9 @@ impl Cache {
                  activity_comment          TEXT,
                  document_chembl_id        TEXT,
                  document_year             INTEGER,
-                 fetched_at                INTEGER NOT NULL
+                 fetched_at                INTEGER NOT NULL,
+                 PRIMARY KEY (queried_chembl_id, activity_id)
              );
-             CREATE INDEX IF NOT EXISTS activity_by_molecule
-                 ON activity (molecule_chembl_id, standard_type);
              CREATE TABLE IF NOT EXISTS target_detail (
                  target_chembl_id TEXT PRIMARY KEY,
                  pref_name        TEXT,
@@ -311,6 +324,17 @@ impl Cache {
         }
     }
 
+    /// The cached compound a name stands for, either because it was searched
+    /// before or because it is ChEMBL's own preferred name.
+    pub fn find_by_name(&self, name: &str) -> Result<Option<CachedCompound>, CacheError> {
+        if let Some(id) = self.resolve_alias(name)?
+            && let Some(cached) = self.get_compound(&id)?
+        {
+            return Ok(Some(cached));
+        }
+        self.find_by_pref_name(name)
+    }
+
     /// Remember that a search term resolved to a ChEMBL ID.
     pub fn put_alias(&self, query: &str, chembl_id: &str) -> Result<(), CacheError> {
         self.conn.execute(
@@ -337,7 +361,11 @@ impl Cache {
 
     // --------------------------------------------------------------- activities
 
-    /// Replace the cached activities for one molecule and type set.
+    /// Replace the cached activities for one molecule. A molecule has one
+    /// cached fetch at a time, so this also drops one of another type set.
+    ///
+    /// `molecule_chembl_id` is the ID that was queried. Each record keeps its
+    /// own, which differs when a salt form was tested.
     pub fn put_activities(
         &mut self,
         molecule_chembl_id: &str,
@@ -351,9 +379,14 @@ impl Cache {
         let tx: Transaction<'_> = self.conn.transaction()?;
         {
             // Rows for this molecule are replaced wholesale, so a record ChEMBL
-            // has withdrawn does not linger in the cache.
+            // has withdrawn does not linger in the cache. Every stamp goes with
+            // them: one left behind would vouch for rows that are gone.
             tx.execute(
-                "DELETE FROM activity WHERE molecule_chembl_id = ?1",
+                "DELETE FROM activity WHERE queried_chembl_id = ?1",
+                params![molecule_chembl_id],
+            )?;
+            tx.execute(
+                "DELETE FROM activity_fetch WHERE molecule_chembl_id = ?1",
                 params![molecule_chembl_id],
             )?;
 
@@ -364,14 +397,15 @@ impl Cache {
                      target_organism, standard_type, standard_relation, standard_value,
                      standard_units, standard_upper_value, standard_text_value, pchembl_value,
                      data_validity_comment, potential_duplicate, activity_comment,
-                     document_chembl_id, document_year, fetched_at, assay_variant_accession
+                     document_chembl_id, document_year, fetched_at, assay_variant_accession,
+                     queried_chembl_id
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-                           ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+                           ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
             )?;
             for record in records {
                 stmt.execute(params![
                     record.activity_id,
-                    molecule_chembl_id,
+                    record.molecule_chembl_id,
                     record.parent_molecule_chembl_id,
                     record.assay_chembl_id,
                     record.assay_type.code(),
@@ -393,6 +427,7 @@ impl Cache {
                     record.document_year,
                     fetched_at,
                     record.assay_variant_accession,
+                    molecule_chembl_id,
                 ])?;
             }
 
@@ -400,13 +435,7 @@ impl Cache {
                 "INSERT INTO activity_fetch
                      (molecule_chembl_id, type_set, fetched_at, chembl_release, total_count,
                       stored_records, complete)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                 ON CONFLICT(molecule_chembl_id, type_set) DO UPDATE SET
-                     fetched_at = excluded.fetched_at,
-                     chembl_release = excluded.chembl_release,
-                     total_count = excluded.total_count,
-                     stored_records = excluded.stored_records,
-                     complete = excluded.complete",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
                     molecule_chembl_id,
                     query.type_set_key(),
@@ -449,7 +478,8 @@ impl Cache {
 
     /// Find a cached fetch that covers `query`.
     ///
-    /// An exact match on the requested measurement types is preferred. Failing
+    /// An exact match on the requested measurement types is preferred, even an
+    /// incomplete one: see [`FetchStamp::holds_enough`]. Failing
     /// that, a complete fetch of a *broader* set covers a narrower request —
     /// the extra records are then filtered out locally and counted, so nothing
     /// is hidden. A narrower cached fetch never covers a broader request.
@@ -495,7 +525,7 @@ impl Cache {
         Ok(best)
     }
 
-    /// Read cached activities for a molecule.
+    /// Read the cached activities fetched for a queried ID, in every form.
     pub fn get_activities(
         &self,
         molecule_chembl_id: &str,
@@ -507,7 +537,7 @@ impl Cache {
                     standard_units, standard_upper_value, standard_text_value, pchembl_value,
                     data_validity_comment, potential_duplicate, activity_comment,
                     document_chembl_id, document_year, assay_variant_accession
-             FROM activity WHERE molecule_chembl_id = ?1 ORDER BY activity_id",
+             FROM activity WHERE queried_chembl_id = ?1 ORDER BY activity_id",
         )?;
         let rows = stmt.query_map(params![molecule_chembl_id], |row| {
             let relation: Option<String> = row.get(10)?;
@@ -974,7 +1004,7 @@ mod tests {
             .covering_stamp("CHEMBL941", &narrower)
             .expect("lookup")
             .expect("the wider fetch covers it");
-        assert_eq!(covering.0, "EC50,IC50,KD,KI");
+        assert_eq!(covering.0, "EC50,IC50,Kd,Ki");
 
         // The reverse must not hold: a Ki-only fetch cannot answer a Ki+IC50
         // question.
@@ -995,6 +1025,68 @@ mod tests {
                 .expect("lookup")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_fetch_of_other_types_replaces_the_earlier_one() {
+        let mut cache = Cache::open_in_memory().expect("cache");
+        let other = ActivityQuery {
+            standard_types: vec!["IC50".into(), "Potency".into()],
+            max_records: 5_000,
+        };
+        for query in [&sample_query(), &other] {
+            cache
+                .put_activities(
+                    "CHEMBL941",
+                    query,
+                    &[sample_record(1, "=", Some(40.0))],
+                    Some(1),
+                    true,
+                    None,
+                )
+                .expect("store");
+        }
+        assert!(
+            cache
+                .covering_stamp("CHEMBL941", &sample_query())
+                .expect("lookup")
+                .is_none(),
+            "its rows are gone, so its stamp must be too"
+        );
+        assert!(
+            cache
+                .covering_stamp("CHEMBL941", &other)
+                .expect("lookup")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_record_reached_through_two_compounds_is_kept_for_both() {
+        let mut cache = Cache::open_in_memory().expect("cache");
+        let salt_record = ActivityRecord {
+            molecule_chembl_id: "CHEMBL1642".to_string(),
+            ..sample_record(1, "=", Some(40.0))
+        };
+        for queried in ["CHEMBL941", "CHEMBL1642"] {
+            cache
+                .put_activities(
+                    queried,
+                    &sample_query(),
+                    std::slice::from_ref(&salt_record),
+                    Some(1),
+                    true,
+                    None,
+                )
+                .expect("store");
+        }
+        for queried in ["CHEMBL941", "CHEMBL1642"] {
+            assert_eq!(
+                cache.get_activities(queried).expect("load"),
+                std::slice::from_ref(&salt_record),
+                "{queried}"
+            );
+        }
     }
 
     #[test]
@@ -1053,6 +1145,28 @@ mod tests {
         let loaded = cache.get_activities("CHEMBL941").expect("load");
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].value, Some(41.0));
+    }
+
+    #[test]
+    fn a_cache_with_an_older_layout_is_rebuilt() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("cache.sqlite3");
+        let old = Connection::open(&path).expect("old cache");
+        old.execute_batch(
+            "CREATE TABLE activity (activity_id INTEGER PRIMARY KEY, molecule_chembl_id TEXT);
+             INSERT INTO activity VALUES (1, 'CHEMBL941');
+             PRAGMA user_version = 2;",
+        )
+        .expect("old layout");
+        drop(old);
+
+        let mut cache = Cache::open(&path).expect("reopened");
+        assert_eq!(cache.stats().expect("stats").activities, 0);
+        let records = [sample_record(1, "=", Some(40.0))];
+        cache
+            .put_activities("CHEMBL941", &sample_query(), &records, Some(1), true, None)
+            .expect("store");
+        assert_eq!(cache.get_activities("CHEMBL941").expect("load"), records);
     }
 
     #[test]

@@ -30,10 +30,7 @@ fn real_data_is_never_pooled_across_type_assay_or_unit() {
                 .iter()
                 .find(|r| r.activity_id == *id)
                 .expect("grouped record exists");
-            assert_eq!(
-                record.standard_type.to_ascii_uppercase(),
-                group.key.standard_type
-            );
+            assert_eq!(record.standard_type, group.key.standard_type);
             assert_eq!(record.assay_type, group.key.assay_type);
             assert_eq!(record.units, group.key.units);
             assert_eq!(record.target, group.key.target);
@@ -97,7 +94,7 @@ fn each_abl1_mutant_keeps_its_own_kd() {
     let mut found: Vec<(Option<&str>, usize, f64)> = analysis
         .groups
         .iter()
-        .filter(|g| g.key.target.chembl_id == "CHEMBL1862" && g.key.standard_type == "KD")
+        .filter(|g| g.key.target.chembl_id == "CHEMBL1862" && g.key.standard_type == "Kd")
         .filter_map(|g| {
             let summary = g.summary.as_ref()?;
             Some((g.key.variant.as_deref(), summary.n, summary.median))

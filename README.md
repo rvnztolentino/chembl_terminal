@@ -59,6 +59,8 @@ Anything that disagrees is listed with its reason instead.
 
 - Ki, Kd, IC50 and EC50 are never mixed, nor are different assay types, units or
   mutant forms of a target.
+- Salts and other forms of a compound are pooled with it. The results say how
+  many records come from other forms, and which ones.
 - Every median is a summary, shown with its sample size and spread.
 - Bounds (`>` or `<`) are flagged but never averaged as exact values.
 - Missing data is counted, never estimated.

@@ -81,7 +81,7 @@ fn name_and_synonym_searches_parse() {
     assert!(ids.contains(&"CHEMBL941".to_string()), "{ids:?}");
     assert!(ids.contains(&"CHEMBL1642".to_string()), "{ids:?}");
 
-    // The mesylate salt points at the parent, which is where activities live.
+    // The mesylate salt points at the parent, which finds every form's records.
     let salt = by_synonym
         .molecules
         .into_iter()

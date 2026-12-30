@@ -49,7 +49,8 @@ pub mod raw;
 
 pub use client::{
     ActivityFetch, ActivityQuery, ChemblClient, ChemblStatus, ClientConfig, DEFAULT_BASE_URL,
-    MAX_PAGE_SIZE, default_user_agent, looks_like_chembl_id, normalise_chembl_id,
+    MAX_PAGE_SIZE, canonical_standard_type, default_user_agent, looks_like_chembl_id,
+    normalise_chembl_id,
 };
 pub use domain::{
     ActivityRecord, AssayType, Compound, CompoundProperties, Relation, TargetDetail, TargetProtein,

@@ -532,6 +532,25 @@ fn details_mark_exactly_the_records_that_are_in_the_median() {
 }
 
 #[test]
+fn details_name_the_form_that_was_tested() {
+    let mut loaded = loaded();
+    for record in &mut loaded.records {
+        record.molecule_chembl_id = "CHEMBL1642".to_string();
+    }
+    let mut explorer = Explorer::new(loaded, Filters::default());
+    select_abl1_ic50(&mut explorer);
+    press(&mut explorer, KeyCode::Enter);
+    let text = screen(&mut explorer, MIN_WIDTH, MIN_HEIGHT);
+    assert!(text.contains("tested as CHEMBL1642"), "{text}");
+
+    for record in &mut explorer.loaded.records {
+        record.molecule_chembl_id.clear();
+    }
+    let text = screen(&mut explorer, MIN_WIDTH, MIN_HEIGHT);
+    assert!(text.contains("tested form not recorded"), "{text}");
+}
+
+#[test]
 fn help_opens_over_any_screen_and_scrolls_to_the_citations() {
     let mut explorer = explorer();
     press(&mut explorer, KeyCode::Enter);

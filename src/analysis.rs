@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
-use chembl_api::{ActivityRecord, AssayType, Relation, TargetRef};
+use chembl_api::{ActivityRecord, AssayType, Relation, TargetRef, canonical_standard_type};
 
 /// What to do with records whose relation is `>`/`<`/`>=`/`<=`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -42,7 +42,8 @@ impl CensoredPolicy {
 /// The filters in force. Every one of these is shown to the user.
 #[derive(Debug, Clone, Serialize)]
 pub struct Filters {
-    /// `standard_type` values kept, upper-cased for comparison. Empty = all.
+    /// `standard_type` values kept. Empty = all. Matched as ChEMBL would match
+    /// them, so the cache and the web services give the same answer.
     pub activity_types: Vec<String>,
     /// Assay types kept. Empty = all.
     pub assay_types: Vec<AssayType>,
@@ -58,8 +59,6 @@ pub struct Filters {
 impl Default for Filters {
     fn default() -> Self {
         Self {
-            // ChEMBL's own spelling: `standard_type` is matched case
-            // sensitively by the API, and compared case-insensitively here.
             activity_types: vec![
                 "Ki".to_string(),
                 "Kd".to_string(),
@@ -76,12 +75,12 @@ impl Default for Filters {
 }
 
 impl Filters {
-    fn keeps_activity_type(&self, standard_type: &str) -> bool {
+    pub(crate) fn keeps_activity_type(&self, standard_type: &str) -> bool {
         self.activity_types.is_empty()
             || self
                 .activity_types
                 .iter()
-                .any(|t| t.eq_ignore_ascii_case(standard_type))
+                .any(|t| canonical_standard_type(t) == standard_type)
     }
 
     fn keeps_assay_type(&self, assay_type: &AssayType) -> bool {
@@ -356,7 +355,7 @@ pub fn analyse(records: &[ActivityRecord], filters: &Filters) -> Analysis {
                 .filter(|variant| !variant.is_empty())
                 .map(str::to_string),
             assay_type: record.assay_type.clone(),
-            standard_type: record.standard_type.to_ascii_uppercase(),
+            standard_type: record.standard_type.clone(),
             units: record.units.clone(),
         };
         buckets.entry(key).or_default().push(record);
@@ -491,7 +490,15 @@ fn build_notes(counts: &RecordCounts, groups: &[ActivityGroup], filters: &Filter
     let mut notes = Vec::new();
 
     if counts.fetched == 0 {
-        notes.push("ChEMBL returned no activity records for this compound.".to_string());
+        notes.push(if filters.activity_types.is_empty() {
+            "ChEMBL returned no activity records for this compound.".to_string()
+        } else {
+            // Only these types were asked for, so nothing is known about others.
+            format!(
+                "ChEMBL returned no {} records for this compound. It may have other measurement types (--activity-type all), and ChEMBL matches a type's spelling exactly, case included.",
+                filters.activity_types.join(", ")
+            )
+        });
         return notes;
     }
     if counts.kept == 0 {
@@ -589,6 +596,28 @@ fn quantile(sorted: &[f64], q: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_records_of_some_types_is_not_reported_as_no_records_at_all() {
+        let limited = Filters {
+            activity_types: vec!["ratio".to_string()],
+            ..Filters::default()
+        };
+        let notes = analyse(&[], &limited).notes.join("\n");
+        assert!(
+            notes.contains("no ratio records") && notes.contains("--activity-type"),
+            "{notes}"
+        );
+
+        let all = Filters {
+            activity_types: Vec::new(),
+            ..Filters::default()
+        };
+        assert_eq!(
+            analyse(&[], &all).notes,
+            ["ChEMBL returned no activity records for this compound."]
+        );
+    }
     use chembl_api::TargetRef;
 
     fn record(
@@ -707,7 +736,7 @@ mod tests {
             .iter()
             .map(|g| g.key.standard_type.as_str())
             .collect();
-        for wanted in ["KI", "KD", "IC50", "EC50"] {
+        for wanted in ["Ki", "Kd", "IC50", "EC50"] {
             assert!(types.contains(&wanted), "{wanted} must have its own group");
         }
     }
@@ -719,6 +748,25 @@ mod tests {
         let records = vec![record(1, "CHEMBL1862", "B", "IC50", "=", Some(10.0)), other];
         let analysis = analyse(&records, &Filters::default());
         assert_eq!(analysis.groups.len(), 2, "nM and ug/mL must not be pooled");
+    }
+
+    #[test]
+    fn a_group_names_its_type_as_chembl_spells_it() {
+        let records = vec![
+            record(1, "CHEMBL1862", "B", "Ki", "=", Some(10.0)),
+            record(2, "CHEMBL1862", "B", "Residual activity", "=", Some(10.0)),
+        ];
+        let all = Filters {
+            activity_types: Vec::new(),
+            ..Filters::default()
+        };
+        let mut types: Vec<String> = analyse(&records, &all)
+            .groups
+            .into_iter()
+            .map(|group| group.key.standard_type)
+            .collect();
+        types.sort();
+        assert_eq!(types, ["Ki", "Residual activity"]);
     }
 
     #[test]

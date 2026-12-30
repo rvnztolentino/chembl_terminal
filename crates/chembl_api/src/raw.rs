@@ -285,10 +285,8 @@ impl RawActivity {
             .filter(|t| !t.trim().is_empty())
             .ok_or(SkipReason::MissingTarget)?;
 
-        let molecule_chembl_id = self
-            .molecule_chembl_id
-            .or_else(|| self.parent_molecule_chembl_id.clone())
-            .unwrap_or_default();
+        // The parent is not a substitute: it need not be the form tested.
+        let molecule_chembl_id = self.molecule_chembl_id.unwrap_or_default();
 
         Ok(ActivityRecord {
             activity_id,

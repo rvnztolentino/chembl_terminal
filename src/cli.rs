@@ -4,8 +4,8 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
-use chembl_api::AssayType;
 use chembl_api::DEFAULT_BASE_URL;
+use chembl_api::{AssayType, canonical_standard_type};
 use chembl_terminal::analysis::{CensoredPolicy, Filters};
 use chembl_terminal::app::RunOptions;
 use chembl_terminal::ui::RenderOptions;
@@ -217,15 +217,14 @@ impl From<CensoredArg> for CensoredPolicy {
 impl CompoundArgs {
     /// Translate the flags into the filters and run options the core uses.
     pub fn to_run_options(&self) -> Result<RunOptions, String> {
-        // Kept exactly as written: ChEMBL matches `standard_type` case
-        // sensitively, so `KI` finds nothing where `Ki` finds 323 records.
-        // Local comparisons ignore case regardless.
+        // ChEMBL matches `standard_type` case sensitively, so the common types
+        // get its spelling. Any other type is sent as typed, not guessed at.
         let activity_types = if means_all(&self.activity_type) {
             Vec::new()
         } else {
             self.activity_type
                 .iter()
-                .map(|t| t.trim().to_string())
+                .map(|t| canonical_standard_type(t).to_string())
                 .filter(|t| !t.is_empty())
                 .collect()
         };
@@ -351,6 +350,17 @@ mod tests {
         assert_eq!(cli.compound.source.max_retries, 3);
         let cli = Cli::try_parse_from(["chembl", "x", "--max-retries", "0"]).expect("parse");
         assert_eq!(cli.compound.source.max_retries, 0);
+    }
+
+    #[test]
+    fn known_types_get_chembls_spelling_and_others_stay_as_typed() {
+        let cli = Cli::try_parse_from(["chembl", "x", "--activity-type", "ki,ic50,POTENCY,ratio"])
+            .expect("parse");
+        let options = cli.compound.to_run_options().expect("options");
+        assert_eq!(
+            options.filters.activity_types,
+            ["Ki", "IC50", "Potency", "ratio"]
+        );
     }
 
     #[test]

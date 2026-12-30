@@ -149,15 +149,10 @@ pub fn format_property(value: f64) -> String {
     }
 }
 
-/// ChEMBL's own spelling for a measurement type, for display only.
-///
-/// Filters compare upper-cased, but `KI` is printed back as `Ki`.
-pub fn canonical_activity_type(upper: &str) -> String {
-    match upper.to_ascii_uppercase().as_str() {
-        "KI" => "Ki".to_string(),
-        "KD" => "Kd".to_string(),
-        other => other.to_string(),
-    }
+/// A measurement type for display: ChEMBL's spelling of the common ones, and
+/// any other exactly as it is, so a typo can be seen.
+pub fn canonical_activity_type(raw: &str) -> String {
+    chembl_api::canonical_standard_type(raw).to_string()
 }
 
 #[cfg(test)]
@@ -208,6 +203,12 @@ mod tests {
         assert_eq!(canonical_activity_type("KD"), "Kd");
         assert_eq!(canonical_activity_type("IC50"), "IC50");
         assert_eq!(canonical_activity_type("ec50"), "EC50");
+        assert_eq!(canonical_activity_type("potency"), "Potency");
+        assert_eq!(
+            canonical_activity_type("ratio"),
+            "ratio",
+            "a typo stays visible"
+        );
     }
 
     #[test]

@@ -637,6 +637,10 @@ fn record_note(row: &DetailRow<'_>) -> String {
         None => "Counted in the median".to_string(),
         Some(reason) => format!("Left out of the median: {reason}"),
     }];
+    parts.push(match record.molecule_chembl_id.as_str() {
+        "" => "tested form not recorded".to_string(),
+        form => format!("tested as {form}"),
+    });
     if let Some(comment) = &record.data_validity_comment {
         parts.push(format!("ChEMBL warning: {comment}"));
     }

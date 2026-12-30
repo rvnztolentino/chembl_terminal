@@ -124,6 +124,8 @@ pub struct ChemblStatus {
 #[derive(Debug, Clone)]
 pub struct ActivityQuery {
     /// `standard_type` values, filtered server-side. Empty means no filter.
+    /// ChEMBL matches them case-sensitively, so each is sent through
+    /// [`canonical_standard_type`] first.
     pub standard_types: Vec<String>,
     /// Stop fetching once this many rows are held, so one compound cannot
     /// pull the database. Pages are kept whole, so slightly more may return.
@@ -133,20 +135,39 @@ pub struct ActivityQuery {
 impl ActivityQuery {
     /// A stable key for the requested type set, used to tell cached fetches
     /// of different type sets apart.
+    ///
+    /// Built from the spellings that are sent, since ChEMBL answers `Ratio`
+    /// and `ratio` differently.
     pub fn type_set_key(&self) -> String {
-        if self.standard_types.is_empty() {
+        let mut types = self.sent_types();
+        if types.is_empty() {
             return "ALL".to_string();
         }
-        let mut types: Vec<String> = self
-            .standard_types
-            .iter()
-            .map(|t| t.trim().to_ascii_uppercase())
-            .filter(|t| !t.is_empty())
-            .collect();
-        types.sort();
+        types.sort_unstable();
         types.dedup();
         types.join(",")
     }
+
+    /// The types as they go into the request.
+    fn sent_types(&self) -> Vec<&str> {
+        self.standard_types
+            .iter()
+            .map(|t| canonical_standard_type(t))
+            .filter(|t| !t.is_empty())
+            .collect()
+    }
+}
+
+/// ChEMBL's spelling of a common `standard_type`, whatever case it was typed
+/// in: `ki` becomes `Ki`. A type not known here is returned as typed, only
+/// trimmed, because its right spelling would be a guess.
+pub fn canonical_standard_type(raw: &str) -> &str {
+    const KNOWN: [&str; 5] = ["Ki", "Kd", "IC50", "EC50", "Potency"];
+    let typed = raw.trim();
+    KNOWN
+        .into_iter()
+        .find(|known| known.eq_ignore_ascii_case(typed))
+        .unwrap_or(typed)
 }
 
 /// The outcome of paging through `/activity`.
@@ -310,8 +331,14 @@ impl ChemblClient {
             .map(RawTarget::into_detail))
     }
 
-    /// Page through every activity for a molecule, in `activity_id` order so
+    /// Page through every activity for a compound, in `activity_id` order so
     /// paging is stable, de-duplicating by `activity_id`.
+    ///
+    /// Given a parent compound, this returns the records of all its forms,
+    /// salts included; [`ActivityRecord::molecule_chembl_id`] says which form
+    /// was tested. An ID that is no record's parent, such as a salt's, returns
+    /// the records of that form alone. Finding that out costs one more
+    /// request.
     ///
     /// `progress` is called after each page with the records held so far and
     /// ChEMBL's reported total.
@@ -324,19 +351,12 @@ impl ChemblClient {
         let id = normalise_chembl_id(molecule_chembl_id)?;
         let page_size = self.config.page_size.clamp(1, MAX_PAGE_SIZE);
 
-        let mut type_filter = String::new();
-        if !query.standard_types.is_empty() {
-            let joined = query
-                .standard_types
-                .iter()
-                .map(|t| t.trim())
-                .filter(|t| !t.is_empty())
-                .collect::<Vec<_>>()
-                .join(",");
-            if !joined.is_empty() {
-                type_filter = format!("&standard_type__in={}", encode(&joined));
-            }
-        }
+        let types = query.sent_types();
+        let type_filter = if types.is_empty() {
+            String::new()
+        } else {
+            format!("&standard_type__in={}", encode(&types.join(",")))
+        };
 
         let mut records: Vec<ActivityRecord> = Vec::new();
         let mut seen_ids: std::collections::HashSet<i64> = std::collections::HashSet::new();
@@ -344,11 +364,13 @@ impl ChemblClient {
         let mut total_count = None;
         let mut offset = 0usize;
         let mut truncated = false;
+        let mut id_field = "parent_molecule_chembl_id";
 
         loop {
             let url = format!(
-                "{}/activity.json?molecule_chembl_id={}{}&order_by=activity_id&limit={}&offset={}&only={}",
+                "{}/activity.json?{}={}{}&order_by=activity_id&limit={}&offset={}&only={}",
                 self.config.base_url,
+                id_field,
                 encode(&id),
                 type_filter,
                 page_size,
@@ -359,6 +381,12 @@ impl ChemblClient {
             total_count = page.page_meta.total_count.or(total_count);
 
             let returned = page.activities.len();
+            if returned == 0 && offset == 0 && id_field == "parent_molecule_chembl_id" {
+                // Nothing names this ID as its parent, which is not the same
+                // as there being nothing: ask for the ID itself.
+                id_field = "molecule_chembl_id";
+                continue;
+            }
             for raw in page.activities {
                 match RawActivity::into_domain(raw) {
                     Ok(record) => {
@@ -684,7 +712,7 @@ mod tests {
             max_records: 10,
         };
         assert_eq!(a.type_set_key(), b.type_set_key());
-        assert_eq!(a.type_set_key(), "IC50,KI");
+        assert_eq!(a.type_set_key(), "IC50,Ki");
         assert_eq!(
             ActivityQuery {
                 standard_types: vec![],
@@ -693,6 +721,20 @@ mod tests {
             .type_set_key(),
             "ALL"
         );
+    }
+
+    #[test]
+    fn type_set_key_keeps_the_case_of_types_it_does_not_know() {
+        let key = |kind: &str| {
+            ActivityQuery {
+                standard_types: vec![kind.into()],
+                max_records: 1,
+            }
+            .type_set_key()
+        };
+        assert_eq!(key(" potency "), "Potency");
+        assert_eq!(key("Ratio"), "Ratio");
+        assert_ne!(key("ratio"), key("Ratio"));
     }
 
     #[test]

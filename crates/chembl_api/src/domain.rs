@@ -27,8 +27,9 @@ impl Compound {
         }
     }
 
-    /// The ID whose activities should be queried: the parent, when the
-    /// requested compound is a salt of something else.
+    /// The ID to query for the activities of every form of this compound: the
+    /// parent, when this one is a salt of something else. ChEMBL records each
+    /// activity against the form that was tested.
     pub fn activity_source_id(&self) -> &str {
         match self.parent_chembl_id.as_deref() {
             Some(parent) if parent != self.chembl_id => parent,
@@ -232,6 +233,8 @@ impl fmt::Display for Relation {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActivityRecord {
     pub activity_id: i64,
+    /// The form that was tested, which may be a salt of the parent. Empty when
+    /// ChEMBL does not say.
     pub molecule_chembl_id: String,
     pub parent_molecule_chembl_id: Option<String>,
     pub assay_chembl_id: Option<String>,
@@ -295,7 +298,7 @@ mod tests {
     }
 
     #[test]
-    fn salt_activities_are_read_from_the_parent() {
+    fn every_form_of_a_salt_is_found_through_its_parent() {
         let compound = Compound {
             chembl_id: "CHEMBL1642".to_string(),
             pref_name: Some("IMATINIB MESYLATE".to_string()),
