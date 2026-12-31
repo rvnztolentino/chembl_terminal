@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 /// One HTTP reply.
 #[derive(Debug, Clone)]
@@ -18,6 +19,8 @@ pub struct Reply {
     pub status: u16,
     pub body: String,
     pub headers: Vec<(String, String)>,
+    /// Wait this long halfway through the body.
+    pub stall: Duration,
 }
 
 impl Reply {
@@ -26,6 +29,7 @@ impl Reply {
             status: 200,
             body: body.into(),
             headers: vec![("Content-Type".to_string(), "application/json".to_string())],
+            stall: Duration::ZERO,
         }
     }
 
@@ -34,11 +38,17 @@ impl Reply {
             status,
             body: body.into(),
             headers: vec![("Content-Type".to_string(), "application/json".to_string())],
+            stall: Duration::ZERO,
         }
     }
 
     pub fn with_header(mut self, name: &str, value: &str) -> Self {
         self.headers.push((name.to_string(), value.to_string()));
+        self
+    }
+
+    pub fn stalling_for(mut self, stall: Duration) -> Self {
+        self.stall = stall;
         self
     }
 }
@@ -191,7 +201,13 @@ where
     head.push_str("\r\n");
 
     let _ = stream.write_all(head.as_bytes());
-    let _ = stream.write_all(reply.body.as_bytes());
+    let (first, rest) = reply.body.as_bytes().split_at(reply.body.len() / 2);
+    let _ = stream.write_all(first);
+    if !reply.stall.is_zero() {
+        let _ = stream.flush();
+        thread::sleep(reply.stall);
+    }
+    let _ = stream.write_all(rest);
     let _ = stream.flush();
 }
 
@@ -201,7 +217,9 @@ fn reason(status: u16) -> &'static str {
         404 => "Not Found",
         429 => "Too Many Requests",
         500 => "Internal Server Error",
+        502 => "Bad Gateway",
         503 => "Service Unavailable",
+        504 => "Gateway Timeout",
         _ => "Status",
     }
 }
@@ -308,6 +326,31 @@ pub fn activity_as(
     record["parent_molecule_chembl_id"] = serde_json::json!(parent);
     record["standard_type"] = serde_json::json!(standard_type);
     record
+}
+
+/// `count` captured records numbered from 1, for paging tests.
+pub fn numbered_activities(
+    count: i64,
+    molecule: &str,
+    parent: Option<&str>,
+) -> Vec<serde_json::Value> {
+    let template = activity_as(1, molecule, parent, "IC50");
+    (1..=count)
+        .map(|id| {
+            let mut record = template.clone();
+            record["activity_id"] = serde_json::json!(id);
+            record
+        })
+        .collect()
+}
+
+/// A whole number from a request's query string, such as `limit`.
+pub fn query_number(target: &str, name: &str) -> usize {
+    target
+        .split(['?', '&'])
+        .find_map(|part| part.strip_prefix(name)?.strip_prefix('='))
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_else(|| panic!("no {name} in {target}"))
 }
 
 /// Answer an `/activity.json` request from `records` the way ChEMBL does:

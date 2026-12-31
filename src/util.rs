@@ -1,5 +1,6 @@
 //! Small helpers with no dependencies of their own.
 
+use std::borrow::Cow;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Seconds since the Unix epoch, clamped at 0 for clocks set before 1970.
@@ -79,6 +80,17 @@ pub fn parse_duration(input: &str) -> Result<std::time::Duration, String> {
     Ok(std::time::Duration::from_secs(
         amount.saturating_mul(unit_secs),
     ))
+}
+
+/// Text from outside, safe to print on one line of a terminal: a control
+/// character could move the cursor, change the title or start a new line.
+/// Each becomes `\u{fffd}`, so it is seen and the width stays the same.
+pub fn printable(text: &str) -> Cow<'_, str> {
+    if text.contains(char::is_control) {
+        Cow::Owned(text.replace(char::is_control, "\u{fffd}"))
+    } else {
+        Cow::Borrowed(text)
+    }
 }
 
 /// Truncate to `width` display columns, ending with `…` when cut.

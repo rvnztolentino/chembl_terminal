@@ -1,20 +1,27 @@
 //! `--json` output: the same report, machine readable.
 
+use std::collections::HashSet;
+
+use chembl_api::ActivityRecord;
 use serde::Serialize;
 
+use crate::analysis::exclusion_reason;
 use crate::app::Report;
 use crate::{
-    ATTRIBUTION_NOTE, CITATION_DATABASE, CITATION_WEB_SERVICES, LICENSE_NAME, LICENSE_URL,
+    ATTRIBUTION_NOTE, CITATION_DATABASE, CITATION_PRIMARY, CITATION_WEB_SERVICES, LICENSE_NAME,
+    LICENSE_URL,
 };
 
-/// Bumped when the JSON changes in a breaking way. Version 3 spells
-/// `key.standard_type` as ChEMBL does (`Ki`, not `KI`).
-pub const SCHEMA_VERSION: u32 = 3;
+/// Bumped when the JSON changes in a breaking way. Version 4 leaves potential
+/// duplicates out of summaries unless asked, calculates concentrations on a
+/// log scale, and can carry the single records.
+pub const SCHEMA_VERSION: u32 = 4;
 
 #[derive(Debug, Serialize)]
 struct Attribution {
     license: &'static str,
     license_url: &'static str,
+    citation_primary: &'static str,
     citation_database: &'static str,
     citation_web_services: &'static str,
     note: &'static str,
@@ -31,10 +38,40 @@ struct Envelope<'a> {
     summary_semantics: &'static str,
     #[serde(flatten)]
     report: &'a Report,
+    /// The records behind the groups, matched to them by `activity_ids`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    records: Option<Vec<Record<'a>>>,
 }
 
-/// Render a report as pretty-printed JSON.
-pub fn render(report: &Report) -> Result<String, serde_json::Error> {
+/// One measurement as ChEMBL reports it, and its place in the summaries.
+#[derive(Debug, Serialize)]
+struct Record<'a> {
+    #[serde(flatten)]
+    record: &'a ActivityRecord,
+    /// Null when the record is counted in its group's summary.
+    left_out_because: Option<&'static str>,
+}
+
+/// Render a report as pretty-printed JSON, with every record behind the
+/// groups when `show_records` is set.
+pub fn render(report: &Report, show_records: bool) -> Result<String, serde_json::Error> {
+    let records = show_records.then(|| {
+        let grouped: HashSet<i64> = report
+            .analysis
+            .groups
+            .iter()
+            .flat_map(|group| group.activity_ids.iter().copied())
+            .collect();
+        report
+            .records
+            .iter()
+            .filter(|record| grouped.contains(&record.activity_id))
+            .map(|record| Record {
+                record,
+                left_out_because: exclusion_reason(record, &report.analysis.filters),
+            })
+            .collect()
+    });
     let envelope = Envelope {
         schema_version: SCHEMA_VERSION,
         tool: env!("CARGO_PKG_NAME"),
@@ -42,16 +79,22 @@ pub fn render(report: &Report) -> Result<String, serde_json::Error> {
         attribution: Attribution {
             license: LICENSE_NAME,
             license_url: LICENSE_URL,
+            citation_primary: CITATION_PRIMARY,
             citation_database: CITATION_DATABASE,
             citation_web_services: CITATION_WEB_SERVICES,
             note: ATTRIBUTION_NOTE,
         },
         summary_semantics: "Each group is one target, mutant form, assay type, standard_type and unit. \
              `variant` is the mutant as ChEMBL names it, or null when none is recorded. `summary` is computed \
-             only from records whose relation is '='; n is its sample size. Censored records \
+             only from records whose relation is '='; n is its sample size. `scale` is what the median and \
+             quartiles were calculated on: a log scale for concentrations, a linear one for everything else. \
+             Potential duplicates and records with a data-validity warning are left out unless the filters \
+             include them; when nothing is left, `no_summary_because` says why. `n_other_form` counts records \
+             measured on another form of the compound, such as a salt. Censored records \
              ('>', '<', '>=', '<=') are listed in `censored_values` and never summarised. \
              Records with no value are counted in `n_missing_value` and never interpolated.",
         report,
+        records,
     };
     serde_json::to_string_pretty(&envelope)
 }

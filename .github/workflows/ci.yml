@@ -6,9 +6,14 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
+# The test suite needs no network: it runs against the captured ChEMBL
+# responses in crates/chembl_api/tests/fixtures/ and a loopback test server.
 jobs:
   check:
     name: fmt, clippy, tests
@@ -32,12 +37,80 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Lints
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
-      # The suite needs no network: it runs against the captured ChEMBL
-      # responses in crates/chembl_api/tests/fixtures/ and a loopback test server.
       - name: Tests
-        run: cargo test --workspace --all-targets
+        run: cargo test --locked --workspace --all-targets
 
       - name: Documentation examples
-        run: cargo test --workspace --doc
+        run: cargo test --locked --workspace --doc
+
+  compatibility:
+    name: tests (${{ matrix.os }}, Rust ${{ matrix.rust }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            rust: stable
+          # The minimum promised by `rust-version` in both Cargo.toml files.
+          - os: ubuntu-latest
+            rust: "1.89"
+    env:
+      RUSTUP_TOOLCHAIN: ${{ matrix.rust }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+
+      - name: Cache cargo registry and build output
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ matrix.rust }}-cargo-${{ hashFiles('Cargo.lock') }}
+
+      - name: Tests
+        run: cargo test --locked --workspace --all-targets
+
+      - name: Documentation examples
+        run: cargo test --locked --workspace --doc
+
+  audit:
+    name: dependency audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Pinned to a commit, since this runs a third party's code.
+      - uses: taiki-e/install-action@2e53f2042a857e0917426871cbe3f2a9280eba17 # v2.91.14
+        with:
+          tool: cargo-audit@0.23.0
+
+      - name: Check Cargo.lock against the RustSec advisories
+        run: cargo audit
+
+  package:
+    name: chembl_api package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # The fixtures are ChEMBL data under CC BY-SA 3.0, not MIT code.
+      - name: No test data in the package
+        run: |
+          cargo package --locked --list -p chembl_api > files.txt
+          cat files.txt
+          # Cargo adds .cargo_vcs_info.json itself.
+          if grep -vx '.cargo_vcs_info.json' files.txt | grep -E '^tests/|\.json$'; then
+            echo "test data would be published"
+            exit 1
+          fi
+          rm files.txt
+
+      - name: Build the package as crates.io would
+        run: cargo package --locked -p chembl_api

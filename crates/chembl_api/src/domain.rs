@@ -108,6 +108,7 @@ pub struct TargetDetail {
 /// comparable and should not be pooled.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum AssayType {
     Binding,
     Functional,
@@ -170,6 +171,7 @@ impl fmt::Display for AssayType {
 /// must not be averaged as if they were.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Relation {
     Exact,
     Greater,

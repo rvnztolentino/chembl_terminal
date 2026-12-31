@@ -8,7 +8,7 @@ use std::time::Duration;
 use chembl_api::{ActivityQuery, ApiError, ChemblClient, ClientConfig};
 use support::{
     Reply, TestServer, activity_as, activity_page, filtering_reply, fixture,
-    fixture_activity_count, fixture_reply,
+    fixture_activity_count, fixture_reply, numbered_activities, query_number,
 };
 
 fn fast_client(base_url: String) -> ChemblClient {
@@ -18,7 +18,7 @@ fn fast_client(base_url: String) -> ChemblClient {
         initial_backoff: Duration::from_millis(5),
         max_backoff: Duration::from_millis(20),
         request_timeout: Duration::from_secs(10),
-        ..ClientConfig::default()
+        ..ClientConfig::new("chembl_api-tests")
     })
     .expect("client")
 }
@@ -31,7 +31,7 @@ fn query() -> ActivityQuery {
 }
 
 #[test]
-fn requests_identify_this_crate_by_default_and_ask_for_json() {
+fn requests_ask_for_json() {
     let server = TestServer::start_with_fixtures();
     let mut client = fast_client(server.base_url());
 
@@ -40,15 +40,6 @@ fn requests_identify_this_crate_by_default_and_ask_for_json() {
 
     let seen = server.requests();
     assert_eq!(seen.len(), 1);
-    let agent = seen[0].user_agent.clone().unwrap_or_default();
-    assert!(
-        agent.starts_with("chembl_api/"),
-        "the User-Agent must name this crate: {agent:?}"
-    );
-    assert!(
-        agent.contains("ChEMBL"),
-        "the User-Agent must say what it is doing: {agent:?}"
-    );
     assert_eq!(seen[0].accept.as_deref(), Some("application/json"));
 }
 
@@ -251,7 +242,7 @@ fn records_without_a_parent_are_still_found_and_paged() {
         base_url: server.base_url(),
         min_request_interval: Duration::from_millis(1),
         page_size: 2,
-        ..ClientConfig::default()
+        ..ClientConfig::new("chembl_api-tests")
     })
     .expect("client");
     let fetched = client
@@ -297,6 +288,213 @@ fn max_records_stops_the_walk_and_says_the_data_is_partial() {
     assert!(fetched.records.len() >= 10);
 }
 
+/// The `(limit, offset)` of every activity request, in order.
+fn pages_asked_for(server: &TestServer) -> Vec<(usize, usize)> {
+    server
+        .requests()
+        .iter()
+        .filter(|r| r.target.contains("/activity.json"))
+        .map(|r| {
+            (
+                query_number(&r.target, "limit"),
+                query_number(&r.target, "offset"),
+            )
+        })
+        .collect()
+}
+
+fn client_with_retries(base_url: String, max_retries: u32) -> ChemblClient {
+    ChemblClient::new(ClientConfig {
+        base_url,
+        max_retries,
+        min_request_interval: Duration::ZERO,
+        initial_backoff: Duration::from_millis(1),
+        max_backoff: Duration::from_millis(1),
+        ..ClientConfig::new("chembl_api-tests")
+    })
+    .expect("client")
+}
+
+fn ids(fetched: &chembl_api::ActivityFetch) -> Vec<i64> {
+    fetched.records.iter().map(|r| r.activity_id).collect()
+}
+
+#[test]
+fn a_504_partway_halves_the_page_and_loses_nothing() {
+    let records = numbered_activities(2_600, "CHEMBL941", Some("CHEMBL941"));
+    let server = TestServer::start(move |target, _| {
+        if query_number(target, "offset") >= 1_000 && query_number(target, "limit") > 500 {
+            return Reply::status(504, "");
+        }
+        filtering_reply(target, &records)
+    });
+    // No retries at all: a smaller page is not a retry.
+    let mut client = client_with_retries(server.base_url(), 0);
+    let fetched = client
+        .activities("CHEMBL941", &query(), |_, _| {})
+        .expect("activities");
+
+    assert_eq!(ids(&fetched), (1..=2_600).collect::<Vec<i64>>());
+    assert_eq!(fetched.total_count, Some(2_600));
+    assert!(!fetched.truncated);
+    assert_eq!(
+        pages_asked_for(&server),
+        [
+            (1000, 0),
+            (1000, 1000),
+            (500, 1000),
+            (500, 1500),
+            (500, 2000),
+            (500, 2500),
+        ],
+        "same offset, half the size, and the smaller size is kept"
+    );
+}
+
+#[test]
+fn a_permanent_504_ends_with_the_usual_error() {
+    for (max_retries, expected) in [
+        (0, vec![1000, 500, 250]),
+        (2, vec![1000, 500, 250, 250, 250]),
+    ] {
+        let server = TestServer::start(|_, _| Reply::status(504, ""));
+        let mut client = client_with_retries(server.base_url(), max_retries);
+        let error = client
+            .activities("CHEMBL941", &query(), |_, _| {})
+            .expect_err("must fail");
+        match error {
+            ApiError::RetriesExhausted {
+                status, attempts, ..
+            } => assert_eq!((status, attempts), (504, max_retries + 1)),
+            other => panic!("unexpected error: {other}"),
+        }
+        let sizes: Vec<usize> = pages_asked_for(&server).iter().map(|p| p.0).collect();
+        assert_eq!(sizes, expected);
+    }
+}
+
+#[test]
+fn a_request_that_times_out_here_also_gets_a_smaller_page() {
+    // Once before any reply, once with the body half sent.
+    for stalls_in_body in [false, true] {
+        let records = numbered_activities(600, "CHEMBL941", Some("CHEMBL941"));
+        let server = TestServer::start(move |target, _| {
+            let reply = filtering_reply(target, &records);
+            if query_number(target, "limit") <= 500 {
+                return reply;
+            }
+            let stall = Duration::from_millis(2_500);
+            if stalls_in_body {
+                return reply.stalling_for(stall);
+            }
+            std::thread::sleep(stall);
+            reply
+        });
+        let mut client = ChemblClient::new(ClientConfig {
+            base_url: server.base_url(),
+            max_retries: 0,
+            request_timeout: Duration::from_millis(1_000),
+            ..ClientConfig::new("chembl_api-tests")
+        })
+        .expect("client");
+        let fetched = client
+            .activities("CHEMBL941", &query(), |_, _| {})
+            .expect("activities");
+        assert_eq!(ids(&fetched), (1..=600).collect::<Vec<i64>>());
+        assert_eq!(pages_asked_for(&server), [(1000, 0), (500, 0), (500, 500)]);
+    }
+}
+
+#[test]
+fn a_smaller_page_survives_the_switch_to_the_compounds_own_id() {
+    let records = numbered_activities(600, "CHEMBL7022", None);
+    let server = TestServer::start(move |target, _| {
+        if query_number(target, "limit") > 250 {
+            return Reply::status(504, "");
+        }
+        filtering_reply(target, &records)
+    });
+    let mut client = client_with_retries(server.base_url(), 0);
+    let fetched = client
+        .activities("CHEMBL7022", &query(), |_, _| {})
+        .expect("activities");
+    assert_eq!(ids(&fetched), (1..=600).collect::<Vec<i64>>());
+    assert_eq!(
+        pages_asked_for(&server),
+        [
+            (1000, 0),
+            (500, 0),
+            (250, 0),
+            (250, 0),
+            (250, 250),
+            (250, 500)
+        ]
+    );
+}
+
+#[test]
+fn max_records_still_marks_the_data_partial_after_a_smaller_page() {
+    let records = numbered_activities(1_000, "CHEMBL941", Some("CHEMBL941"));
+    let server = TestServer::start(move |target, _| {
+        if query_number(target, "limit") > 250 {
+            return Reply::status(504, "");
+        }
+        filtering_reply(target, &records)
+    });
+    let mut client = client_with_retries(server.base_url(), 0);
+    for (max_records, held, truncated) in [(600, 750, true), (1_000, 1_000, false)] {
+        let query = ActivityQuery {
+            max_records,
+            ..query()
+        };
+        let fetched = client
+            .activities("CHEMBL941", &query, |_, _| {})
+            .expect("activities");
+        assert_eq!(
+            (fetched.records.len(), fetched.truncated),
+            (held, truncated)
+        );
+    }
+}
+
+#[test]
+fn other_failures_are_retried_at_the_same_page_size() {
+    for status in [429, 500, 502, 503] {
+        let server = TestServer::start(move |target, count| {
+            if count == 1 {
+                return Reply::status(status, "");
+            }
+            fixture_reply(target)
+        });
+        let mut client = client_with_retries(server.base_url(), 1);
+        client
+            .activities("CHEMBL941", &query(), |_, _| {})
+            .expect("activities");
+        assert_eq!(pages_asked_for(&server), [(1000, 0), (1000, 0)], "{status}");
+    }
+}
+
+#[test]
+fn a_page_size_already_small_is_retried_not_halved() {
+    let server = TestServer::start(|target, count| {
+        if count == 1 {
+            return Reply::status(504, "");
+        }
+        fixture_reply(target)
+    });
+    let mut client = ChemblClient::new(ClientConfig {
+        base_url: server.base_url(),
+        initial_backoff: Duration::from_millis(1),
+        page_size: 100,
+        ..ClientConfig::new("chembl_api-tests")
+    })
+    .expect("client");
+    client
+        .activities("CHEMBL941", &query(), |_, _| {})
+        .expect("activities");
+    assert_eq!(pages_asked_for(&server), [(100, 0), (100, 0)]);
+}
+
 #[test]
 fn a_429_is_retried_with_backoff_and_then_succeeds() {
     let server = TestServer::start(|target, count| {
@@ -310,6 +508,109 @@ fn a_429_is_retried_with_backoff_and_then_succeeds() {
     let status = client.status().expect("status after retries");
     assert_eq!(status.db_version.as_deref(), Some("ChEMBL_37"));
     assert_eq!(server.request_count(), 3, "two retries then success");
+}
+
+/// Ask a server that always fails, and report how long the client says it
+/// waited and how long it really took.
+fn waits_against(reply: Reply, max_retries: u32, max_backoff_ms: u64) -> (Duration, Duration) {
+    let server = TestServer::start(move |_, _| reply.clone());
+    let mut client = ChemblClient::new(ClientConfig {
+        base_url: server.base_url(),
+        max_retries,
+        min_request_interval: Duration::ZERO,
+        initial_backoff: Duration::from_millis(100),
+        max_backoff: Duration::from_millis(max_backoff_ms),
+        ..ClientConfig::new("chembl_api-tests")
+    })
+    .expect("client");
+    let started = std::time::Instant::now();
+    match client.status().expect_err("must fail") {
+        ApiError::RetriesExhausted { waited, .. } => (waited, started.elapsed()),
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
+#[test]
+fn retry_after_replaces_the_backoff_and_is_capped() {
+    let limited = || Reply::status(429, "").with_header("Retry-After", "60");
+    let (waited, took) = waits_against(limited(), 2, 300);
+    assert_eq!(
+        waited,
+        Duration::from_millis(600),
+        "twice, capped at 300 ms"
+    );
+    assert!(
+        took >= waited && took < Duration::from_millis(850),
+        "every wait is counted, and there is one per retry: {took:?}"
+    );
+
+    let (waited, _) = waits_against(Reply::status(503, ""), 2, 300);
+    assert_eq!(waited, Duration::from_millis(300), "backoff: 100 + 200 ms");
+}
+
+#[test]
+fn nothing_is_waited_for_after_the_last_attempt() {
+    let limited = Reply::status(503, "").with_header("Retry-After", "60");
+    let (waited, took) = waits_against(limited, 0, 2_000);
+    assert_eq!(waited, Duration::ZERO);
+    assert!(took < Duration::from_millis(1_000), "{took:?}");
+}
+
+#[test]
+fn a_retry_after_on_a_504_is_waited_for_before_the_smaller_page() {
+    let server = TestServer::start(|_, _| Reply::status(504, "").with_header("Retry-After", "60"));
+    let mut client = ChemblClient::new(ClientConfig {
+        base_url: server.base_url(),
+        max_retries: 0,
+        min_request_interval: Duration::ZERO,
+        max_backoff: Duration::from_millis(50),
+        ..ClientConfig::new("chembl_api-tests")
+    })
+    .expect("client");
+    let error = client
+        .activities("CHEMBL941", &query(), |_, _| {})
+        .expect_err("must fail");
+    match error {
+        // Before the pages of 500 and 250; the last attempt waits for nothing.
+        ApiError::RetriesExhausted { waited, .. } => {
+            assert_eq!(waited, Duration::from_millis(100));
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
+#[test]
+fn errors_keep_their_cause_without_naming_the_library_behind_it() {
+    use std::error::Error;
+    type Cause = Box<dyn Error + Send + Sync>;
+
+    let unreachable = {
+        // Bound, then closed again: nothing listens there.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        format!("http://{}", listener.local_addr().expect("address"))
+    };
+    let error = client_with_retries(unreachable, 0)
+        .status()
+        .expect_err("nothing listens");
+    assert!(error.is_retryable() && error.source().is_some(), "{error}");
+    match error {
+        ApiError::Transport { source, .. } => {
+            let _: Cause = source;
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+
+    let server = TestServer::start(|_, _| Reply::json("not json"));
+    let error = client_with_retries(server.base_url(), 0)
+        .status()
+        .expect_err("not JSON");
+    assert!(!error.is_retryable() && error.source().is_some(), "{error}");
+    match error {
+        ApiError::Decode { source, .. } => {
+            let _: Cause = source;
+        }
+        other => panic!("unexpected error: {other}"),
+    }
 }
 
 #[test]
@@ -398,7 +699,7 @@ fn an_unknown_name_yields_no_matches_rather_than_an_error() {
 fn plain_http_is_refused_for_anything_but_loopback() {
     let outcome = ChemblClient::new(ClientConfig {
         base_url: "http://www.ebi.ac.uk/chembl/api/data".to_string(),
-        ..ClientConfig::default()
+        ..ClientConfig::new("chembl_api-tests")
     });
     match outcome {
         Ok(_) => panic!("plaintext to a public host must be refused"),

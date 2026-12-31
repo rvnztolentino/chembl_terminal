@@ -220,6 +220,7 @@ impl RawTarget {
 
 /// Why a raw activity row could not become an [`ActivityRecord`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SkipReason {
     MissingActivityId,
     MissingStandardType,

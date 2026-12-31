@@ -28,7 +28,7 @@ fn loaded() -> Loaded {
     let mut client = ChemblClient::new(ClientConfig {
         base_url: server.base_url(),
         min_request_interval: Duration::from_millis(1),
-        ..ClientConfig::default()
+        ..ClientConfig::new("chembl_terminal-tests")
     })
     .expect("client");
     load_compound(
@@ -100,6 +100,7 @@ fn abl1_protein(explorer: &Explorer) -> ProteinInfo {
         }],
         unknown_accessions: Vec::new(),
         unattributed: Vec::new(),
+        warnings: Vec::new(),
         source: DataSource::Network,
         fetched_at: now_unix(),
     }
@@ -185,7 +186,7 @@ fn every_filter_in_force_is_on_the_results_screen() {
             "Organism: all",
             "Bounds: flagged, not averaged",
             "ChEMBL warnings: not in medians",
-            "Duplicates: counted",
+            "Duplicates: not in medians",
             "Sort: N, largest first",
             "300 records",
         ] {
@@ -211,12 +212,14 @@ fn a_median_always_has_its_sample_size_and_spread_beside_it() {
             header.contains(" N ") && header.contains("IQR"),
             "at {width} columns:\n{text}"
         );
-        // The hand-checked ABL1 group: seven values, median 98, 38 to 1100.
+        // The hand-checked ABL1 group: six values, median 104, 38 to 1100.
         assert!(
-            text.contains("IC50 median 98.0 nM from 7 values"),
+            text.contains("IC50 median 104 nM from 6 values"),
             "at {width} columns:\n{text}"
         );
         assert!(text.contains("range 38.0–1100"), "{text}");
+        assert!(text.contains("7 records · log scale"), "{text}");
+        assert!(text.contains("1 potential duplicate (excluded)"), "{text}");
     }
 }
 
@@ -506,7 +509,7 @@ fn details_mark_exactly_the_records_that_are_in_the_median() {
     assert_eq!(explorer.screen, Screen::Details);
     let text = screen(&mut explorer, 100, 30);
     assert!(
-        text.contains("7 records · ✓ 7 counted in the median · – 0 left out"),
+        text.contains("7 records · ✓ 6 counted in the median · – 1 left out"),
         "{text}"
     );
     press(&mut explorer, KeyCode::Esc);
@@ -529,6 +532,52 @@ fn details_mark_exactly_the_records_that_are_in_the_median() {
         text.contains("Left out of the median: a bound, not an exact value"),
         "{text}"
     );
+}
+
+#[test]
+fn duplicates_can_be_let_into_the_medians() {
+    let mut explorer = explorer();
+    let median = |explorer: &mut Explorer| {
+        select_abl1_ic50(explorer);
+        let summary = explorer.selected_group().and_then(|g| g.summary.clone());
+        summary.map(|s| (s.n, s.median.round()))
+    };
+    assert_eq!(median(&mut explorer), Some((6, 104.0)));
+    assert!(!explorer.is_on(&FilterItem::Duplicates));
+    toggle(&mut explorer, &FilterItem::Duplicates);
+    assert_eq!(median(&mut explorer), Some((7, 98.0)));
+    press(&mut explorer, KeyCode::Esc);
+    let text = screen(&mut explorer, 120, 30);
+    assert!(text.contains("Duplicates: in medians"), "{text}");
+}
+
+#[test]
+fn a_row_of_only_duplicates_says_why_it_has_no_median() {
+    let mut loaded = loaded();
+    for record in &mut loaded.records {
+        record.potential_duplicate = true;
+    }
+    let mut explorer = Explorer::new(loaded, Filters::default());
+    select_abl1_ic50(&mut explorer);
+    let text = screen(&mut explorer, MIN_WIDTH, MIN_HEIGHT);
+    assert!(
+        text.contains("every exact value is a potential duplicate"),
+        "{text}"
+    );
+}
+
+#[test]
+fn records_of_another_form_are_counted_in_the_row() {
+    let mut loaded = loaded();
+    for record in &mut loaded.records {
+        record.molecule_chembl_id = "CHEMBL1642".to_string();
+    }
+    let mut explorer = Explorer::new(loaded, Filters::default());
+    select_abl1_ic50(&mut explorer);
+    let text = screen(&mut explorer, 160, 40);
+    let row = text.lines().find(|l| l.contains('▶')).expect("selection");
+    assert!(row.contains("&7"), "{row}");
+    assert!(text.contains("7 on another form"), "{text}");
 }
 
 #[test]
@@ -571,7 +620,7 @@ fn pressing_p_asks_for_the_protein_behind_the_selected_row() {
     select_abl1_variant(&mut explorer, Some("T315I"));
     press(&mut explorer, KeyCode::Char('p'));
     assert_eq!(explorer.screen, Screen::Protein);
-    assert!(explorer.protein_loading);
+    assert!(explorer.protein_is_loading());
 
     let text = screen(&mut explorer, 80, 24);
     assert!(text.contains("Looking up the protein"), "{text}");
@@ -595,7 +644,7 @@ fn pressing_p_asks_for_the_protein_behind_the_selected_row() {
     explorer.put_protein("CHEMBL1862", info);
     press(&mut explorer, KeyCode::Esc);
     press(&mut explorer, KeyCode::Char('p'));
-    assert!(!explorer.protein_loading);
+    assert!(!explorer.protein_is_loading());
     assert!(explorer.take_protein_request().is_none());
 }
 
@@ -752,11 +801,13 @@ fn a_target_with_no_protein_says_so() {
             proteins: Vec::new(),
             unknown_accessions: Vec::new(),
             unattributed: Vec::new(),
+            warnings: Vec::new(),
             source: DataSource::Cache,
             fetched_at: now_unix(),
         },
     );
     let text = screen(&mut explorer, 90, 30);
+    assert!(text.contains("to show. Target type"), "{text}");
     assert!(text.contains("ChEMBL records no protein"), "{text}");
     assert!(text.contains("CELL-LINE"), "{text}");
     assert!(
@@ -766,14 +817,156 @@ fn a_target_with_no_protein_says_so() {
 }
 
 #[test]
+fn a_protein_that_could_not_be_saved_is_shown_with_a_warning() {
+    let mut explorer = explorer();
+    select_abl1_variant(&mut explorer, Some("T315I"));
+    press(&mut explorer, KeyCode::Char('p'));
+    let mut info = abl1_protein(&explorer);
+    info.warnings = vec!["P00519 could not be saved to the cache (disk is full).".to_string()];
+    explorer.put_protein("CHEMBL1862", info);
+    let text = screen(&mut explorer, 100, 44);
+    assert!(text.contains("! P00519 could not be saved"), "{text}");
+    assert!(text.contains("UniProt P00519"), "{text}");
+}
+
+#[test]
+fn protein_messages_have_no_runs_of_spaces() {
+    let mut explorer = explorer();
+    select_abl1_variant(&mut explorer, Some("T315I"));
+    press(&mut explorer, KeyCode::Char('p'));
+    let mut info = abl1_protein(&explorer);
+    info.proteins.clear();
+    info.unknown_accessions = vec!["P99999".to_string()];
+    info.unattributed = vec!["T315I".to_string()];
+    explorer.put_protein("CHEMBL1862", info);
+    let text = screen(&mut explorer, 250, 30);
+    for expected in [
+        "no sequence to show. Target type: ",
+        "names for this target, so its sequence is not shown.",
+        "does not say which protein was mutated: T315I.",
+    ] {
+        assert!(text.contains(expected), "`{expected}` missing:\n{text}");
+    }
+}
+
+#[test]
+fn asking_for_a_protein_without_a_row_says_so_on_the_results_screen() {
+    let mut explorer = explorer();
+    type_keys(&mut explorer, "/nothing matches this");
+    press(&mut explorer, KeyCode::Enter);
+    press(&mut explorer, KeyCode::Char('p'));
+    assert_eq!(explorer.screen, Screen::Results);
+    for (width, height) in [(120, 40), (MIN_WIDTH, MIN_HEIGHT)] {
+        let text = screen(&mut explorer, width, height);
+        assert!(text.contains("Select a row first."), "{text}");
+    }
+    press(&mut explorer, KeyCode::Down);
+    let text = screen(&mut explorer, 120, 40);
+    assert!(!text.contains("Select a row first."), "{text}");
+}
+
+#[test]
+fn each_protein_keeps_its_own_loading_and_error_state() {
+    let mut explorer = explorer();
+    let info = abl1_protein(&explorer);
+    select_abl1_variant(&mut explorer, Some("T315I"));
+    press(&mut explorer, KeyCode::Char('p'));
+    explorer.take_protein_request().expect("ABL1 is asked for");
+    explorer.put_protein("CHEMBL1862", info);
+    press(&mut explorer, KeyCode::Esc);
+
+    // Another target starts loading, and ABL1 is opened meanwhile.
+    let other = (0..explorer.rows.len())
+        .find(|&row| {
+            let group = &explorer.analysis.groups[explorer.rows[row]];
+            group.key.target.chembl_id != "CHEMBL1862"
+        })
+        .expect("another target");
+    explorer.table.select(Some(other));
+    press(&mut explorer, KeyCode::Char('p'));
+    let slow = explorer
+        .take_protein_request()
+        .expect("a request")
+        .target_chembl_id;
+    press(&mut explorer, KeyCode::Esc);
+    select_abl1_variant(&mut explorer, Some("T315I"));
+    press(&mut explorer, KeyCode::Char('p'));
+    let text = screen(&mut explorer, 100, 44);
+    assert!(text.contains("UniProt P00519"), "{text}");
+    assert!(!text.contains("Looking up"), "{text}");
+
+    // Its failure does not touch ABL1 either.
+    explorer.protein_failed(&slow, "no answer");
+    let text = screen(&mut explorer, 100, 44);
+    assert!(text.contains("UniProt P00519"), "{text}");
+    assert!(!text.contains("no answer"), "{text}");
+
+    press(&mut explorer, KeyCode::Esc);
+    explorer.table.select(Some(other));
+    press(&mut explorer, KeyCode::Char('p'));
+    assert!(explorer.protein_is_loading(), "opening it again retries");
+    explorer.take_protein_request().expect("a second try");
+    press(&mut explorer, KeyCode::Esc);
+    press(&mut explorer, KeyCode::Char('p'));
+    assert!(explorer.protein_is_loading());
+    assert!(
+        explorer.take_protein_request().is_none(),
+        "one that is on its way is not asked for twice"
+    );
+}
+
+#[test]
+fn control_characters_from_the_data_are_not_drawn() {
+    let evil = "a\u{1b}[2J\u{9b}2J\u{7}\r\nb";
+    let mut loaded = loaded();
+    loaded.compound.pref_name = Some(evil.to_string());
+    loaded.warnings = vec![evil.to_string()];
+    for record in &mut loaded.records {
+        record.target.pref_name = Some(evil.to_string());
+        record.target.organism = Some(evil.to_string());
+        record.units = Some(evil.to_string());
+        record.assay_chembl_id = Some(evil.to_string());
+    }
+    let mut explorer = Explorer::new(loaded, Filters::default());
+    let mut info = abl1_protein(&explorer);
+    info.target.pref_name = Some(evil.to_string());
+    info.proteins[0].entry.function = Some(evil.to_string());
+    info.proteins[0].entry.name = Some(evil.to_string());
+    let check = |explorer: &mut Explorer| {
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).expect("terminal");
+        terminal.draw(|frame| draw(frame, explorer)).expect("draw");
+        for cell in terminal.backend().buffer().content() {
+            assert!(!cell.symbol().contains(char::is_control), "{cell:?}");
+        }
+    };
+    check(&mut explorer);
+    press(&mut explorer, KeyCode::Enter);
+    check(&mut explorer);
+    press(&mut explorer, KeyCode::Esc);
+    press(&mut explorer, KeyCode::Char('f'));
+    check(&mut explorer);
+    press(&mut explorer, KeyCode::Esc);
+    press(&mut explorer, KeyCode::Char('p'));
+    let target = explorer.protein_target.clone().expect("a target");
+    explorer.put_protein(&target, info);
+    check(&mut explorer);
+}
+
+#[test]
 fn a_failed_protein_lookup_is_explained_and_recoverable() {
     let mut explorer = explorer();
     press(&mut explorer, KeyCode::Char('p'));
-    explorer.take_protein_request();
-    explorer.protein_failed("offline: the protein for CHEMBL1862 is not in the cache");
+    let target = explorer
+        .take_protein_request()
+        .expect("a request")
+        .target_chembl_id;
+    explorer.protein_failed(
+        &target,
+        "offline: the protein for CHEMBL1862 is not in the cache",
+    );
     let text = screen(&mut explorer, 90, 30);
     assert!(text.contains("is not in the cache"), "{text}");
-    assert!(!explorer.protein_loading);
+    assert!(!explorer.protein_is_loading());
 
     press(&mut explorer, KeyCode::Esc);
     assert_eq!(explorer.screen, Screen::Results, "Esc returns to the rows");

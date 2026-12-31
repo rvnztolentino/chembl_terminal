@@ -203,6 +203,40 @@ fn a_server_error_is_retried_then_reported() {
 /// `Content-Encoding` header; this asks the real service, so that regression
 /// can be found again.
 #[test]
+fn retry_after_is_honoured_once_per_retry_and_never_after_the_last() {
+    let took = |max_retries: u32, retry_after: Option<&'static str>| {
+        let server = TestServer::start(move |_target, _count| {
+            let reply = Reply::status(429, "");
+            match retry_after {
+                Some(value) => reply.with_header("Retry-After", value),
+                None => reply,
+            }
+        });
+        let mut client = UniprotClient::new(UniprotConfig {
+            base_url: server.base_url(),
+            max_retries,
+            min_request_interval: Duration::ZERO,
+            initial_backoff: Duration::from_millis(10),
+            max_backoff: Duration::from_millis(400),
+            ..UniprotConfig::new("chembl_terminal test")
+        })
+        .expect("client");
+        let started = std::time::Instant::now();
+        client
+            .proteins(&["P00519".to_string()])
+            .expect_err("must fail");
+        started.elapsed()
+    };
+    let waited = took(1, Some("60"));
+    assert!(
+        waited >= Duration::from_millis(400) && waited < Duration::from_millis(750),
+        "one capped wait: {waited:?}"
+    );
+    assert!(took(0, Some("60")) < Duration::from_millis(300));
+    assert!(took(1, None) < Duration::from_millis(300), "plain backoff");
+}
+
+#[test]
 #[ignore = "talks to the real UniProt service"]
 fn live_uniprot_answers_with_readable_json() {
     let mut client =

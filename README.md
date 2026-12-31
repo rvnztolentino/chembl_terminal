@@ -1,6 +1,6 @@
 # chembl_terminal
 
-Explore compound–target bioactivity data from
+Explore compound-target bioactivity data from
 [ChEMBL](https://www.ebi.ac.uk/chembl/) in your terminal. Look up a compound by
 name, trade name or ChEMBL ID and get its records summarised per target.
 
@@ -18,11 +18,10 @@ cargo install --path .
 ## Usage
 
 ```bash
-chembl caffeine              # look up a compound
 chembl tui imatinib          # explore the results interactively
+chembl caffeine              # print a summary table
 chembl caffeine --offline    # answer from the cache only
 chembl caffeine --json       # machine-readable output
-chembl status                # check ChEMBL is reachable
 chembl cache status          # see what is cached
 ```
 
@@ -32,9 +31,8 @@ Narrow the results with filters:
 chembl caffeine --organism "Homo sapiens" --assay-type B --activity-type Ki
 ```
 
-Large compounds can take over a minute on the first run. Results are then cached
-in `~/.cache/chembl-terminal/chembl.sqlite3`; set `CHEMBL_TERMINAL_CACHE` or pass
-`--cache-path` to move it. See `chembl --help` for every option.
+Large compounds can take over a minute on the first run. Results are cached in
+`~/.cache/chembl-terminal/`. See `chembl --help` for every option.
 
 ## Interactive view
 
@@ -48,31 +46,27 @@ in `~/.cache/chembl-terminal/chembl.sqlite3`; set `CHEMBL_TERMINAL_CACHE` or pas
 | `?` | Help |
 | `q` | Quit |
 
-The protein screen shows what the protein does and its reference sequence, with
-the mutated residues marked. To try, open `chembl tui imatinib`, type `/t315i`,
-press `Enter`, then `p`.
-
-A mutation is marked only where the sequence holds the residue ChEMBL names.
-Anything that disagrees is listed with its reason instead.
+The protein screen shows what the protein does and its sequence, with mutated
+residues marked. To try it, open `chembl tui imatinib`, type `/t315i`, press
+`Enter`, then `p`.
 
 ## Reading results
 
-- Ki, Kd, IC50 and EC50 are never mixed, nor are different assay types, units or
-  mutant forms of a target.
-- Salts and other forms of a compound are pooled with it. The results say how
-  many records come from other forms, and which ones.
+- Ki, Kd, IC50 and EC50 are never mixed, nor are assay types, units or mutants.
 - Every median is a summary, shown with its sample size and spread.
-- Bounds (`>` or `<`) are flagged but never averaged as exact values.
-- Missing data is counted, never estimated.
-- Records ChEMBL flags as questionable are left out of summaries by default;
-  potential duplicates are counted.
-- Active filters are always printed with the results.
+- Concentrations use a log-scale median: 1 and 10,000 nM give 100. Everything
+  else uses a linear scale.
+- Bounds (`>` or `<`) and missing values are counted, never averaged or
+  estimated.
+- Potential duplicates and records ChEMBL flags are left out of medians. Add
+  them with `--include-duplicates` and `--include-flagged`.
+- Salts are pooled with the compound and counted in each row (`&n`).
+- `--show-records` lists the measurements behind each row.
 
 ## Development
 
 The ChEMBL client is a separate library in
-[`crates/chembl_api`](crates/chembl_api). Tests run offline against saved
-responses:
+[`crates/chembl_api`](crates/chembl_api). Tests run offline:
 
 ```bash
 cargo test

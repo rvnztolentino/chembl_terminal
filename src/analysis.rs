@@ -4,14 +4,20 @@
 //!
 //! * Records are grouped by target **and** mutant form **and** assay type
 //!   **and** `standard_type` **and** units. A mutant can bind a thousand times
-//!   more weakly than the usual protein, so the two never share a median. Ki, Kd, IC50 and EC50 are never pooled, and neither are
-//!   binding and functional assays, or nM and µg/mL.
+//!   more weakly than the usual protein, so the two never share a median. Ki,
+//!   Kd, IC50 and EC50 are never pooled, and neither are binding and functional
+//!   assays, or nM and µg/mL.
 //! * A summary carries `n` and the spread it was computed from, always.
 //! * Censored records (`>`, `<`, `>=`, `<=`) never enter a summary.
+//! * Potential duplicates and records with a ChEMBL warning are counted, but
+//!   left out of summaries unless asked for.
+//! * Concentrations are summarised on a log scale, everything else on a linear
+//!   one; see [`Scale`].
 //! * Records without a value are counted, never interpolated.
 //! * Every filter is explicit and reported, so nothing is dropped silently.
 
-use std::collections::BTreeMap;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashSet};
 
 use serde::Serialize;
 
@@ -52,8 +58,8 @@ pub struct Filters {
     pub censored: CensoredPolicy,
     /// Keep records carrying a ChEMBL `data_validity_comment` in summaries.
     pub include_validity_flagged: bool,
-    /// Drop records ChEMBL marks `potential_duplicate`.
-    pub exclude_potential_duplicates: bool,
+    /// Keep records ChEMBL marks `potential_duplicate` in summaries.
+    pub include_potential_duplicates: bool,
 }
 
 impl Default for Filters {
@@ -69,7 +75,7 @@ impl Default for Filters {
             organism: None,
             censored: CensoredPolicy::Flag,
             include_validity_flagged: false,
-            exclude_potential_duplicates: false,
+            include_potential_duplicates: false,
         }
     }
 }
@@ -106,7 +112,6 @@ pub struct RecordCounts {
     pub excluded_organism: usize,
     pub excluded_censored: usize,
     pub excluded_non_censored: usize,
-    pub excluded_potential_duplicate: usize,
 }
 
 /// The identity of a group of comparable measurements.
@@ -144,6 +149,78 @@ impl GroupKey {
     }
 }
 
+/// The scale a median and its quartiles were calculated on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Scale {
+    /// Halfway between 1 and 10000 is 100. Concentrations are compared by how
+    /// many times larger one is than another.
+    Log,
+    /// Halfway between 1 and 9 is 5: percentages, values that already are
+    /// logarithms (pIC50), and rows holding a zero or a negative value.
+    Linear,
+}
+
+impl Scale {
+    fn for_values(standard_type: &str, units: Option<&str>, values: &[f64]) -> Self {
+        let concentration = CONCENTRATION_TYPES.contains(&standard_type) && units != Some("%");
+        if concentration && values.iter().all(|&value| value > 0.0) {
+            Self::Log
+        } else {
+            Self::Linear
+        }
+    }
+
+    /// The point `weight` of the way from `low` to `high`.
+    fn between(self, low: f64, high: f64, weight: f64) -> f64 {
+        match self {
+            // Kept between the two even if the ratio overflows.
+            Self::Log => (low * (high / low).powf(weight)).max(low).min(high),
+            Self::Linear => low * (1.0 - weight) + high * weight,
+        }
+    }
+}
+
+/// Measurement types that are concentrations, as ChEMBL spells them. A type
+/// not listed here is summarised on a linear scale.
+const CONCENTRATION_TYPES: [&str; 17] = [
+    "Ki", "Kd", "Km", "IC50", "IC90", "EC50", "EC90", "AC50", "GI50", "CC50", "TC50", "LC50",
+    "MIC", "MIC50", "MIC90", "MBC", "Potency",
+];
+
+/// Why a group has no summary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NoSummary {
+    NoExactValues,
+    OnlyDuplicates,
+    OnlyFlagged,
+    OnlyDuplicatesOrFlagged,
+}
+
+impl NoSummary {
+    /// A few words, for a table cell.
+    pub fn short(self) -> &'static str {
+        match self {
+            Self::NoExactValues => "no '=' values",
+            Self::OnlyDuplicates => "only duplicates",
+            Self::OnlyFlagged => "only flagged",
+            Self::OnlyDuplicatesOrFlagged => "duplicates, flagged",
+        }
+    }
+
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::NoExactValues => "there are no exact values",
+            Self::OnlyDuplicates => "every exact value is a potential duplicate",
+            Self::OnlyFlagged => "every exact value has a ChEMBL warning",
+            Self::OnlyDuplicatesOrFlagged => {
+                "every exact value is a potential duplicate or has a ChEMBL warning"
+            }
+        }
+    }
+}
+
 /// A summary of the exact values in one group.
 ///
 /// This is a summary of several independent experiments, not a measurement.
@@ -152,6 +229,8 @@ impl GroupKey {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ValueSummary {
     pub n: usize,
+    /// The scale `median`, `q1` and `q3` were calculated on.
+    pub scale: Scale,
     pub median: f64,
     pub q1: f64,
     pub q3: f64,
@@ -161,17 +240,18 @@ pub struct ValueSummary {
 
 impl ValueSummary {
     /// Build a summary from exact values. `None` when there are none.
-    pub fn from_values(values: &[f64]) -> Option<Self> {
+    pub fn from_values(values: &[f64], scale: Scale) -> Option<Self> {
         if values.is_empty() {
             return None;
         }
         let mut sorted: Vec<f64> = values.to_vec();
-        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        sorted.sort_by(f64::total_cmp);
         Some(Self {
             n: sorted.len(),
-            median: quantile(&sorted, 0.5),
-            q1: quantile(&sorted, 0.25),
-            q3: quantile(&sorted, 0.75),
+            scale,
+            median: quantile(&sorted, 0.5, scale),
+            q1: quantile(&sorted, 0.25, scale),
+            q3: quantile(&sorted, 0.75, scale),
             min: sorted[0],
             max: sorted[sorted.len() - 1],
         })
@@ -205,6 +285,8 @@ pub struct ActivityGroup {
     pub key: GroupKey,
     /// Summary of the exact values, or `None` when the group has none.
     pub summary: Option<ValueSummary>,
+    /// Why there is no summary; `None` when there is one.
+    pub no_summary_because: Option<NoSummary>,
     pub n_records: usize,
     pub n_exact: usize,
     pub n_censored: usize,
@@ -214,8 +296,12 @@ pub struct ActivityGroup {
     pub n_validity_flagged: usize,
     /// Records ChEMBL marks as a potential duplicate of another row.
     pub n_potential_duplicate: usize,
+    /// Records measured on another form of the compound, such as a salt.
+    pub n_other_form: usize,
     /// Whether flagged records were allowed into the summary.
     pub validity_flagged_in_summary: bool,
+    /// Whether potential duplicates were allowed into the summary.
+    pub potential_duplicates_in_summary: bool,
     pub censored_values: Vec<CensoredValue>,
     pub documents: usize,
     pub year_range: Option<(i64, i64)>,
@@ -223,7 +309,8 @@ pub struct ActivityGroup {
 }
 
 impl ActivityGroup {
-    /// A one-line statement of what is missing from this group's summary.
+    /// A one-line statement of what to know about the records behind this
+    /// group's summary, and what is missing from it.
     pub fn missing_note(&self) -> Option<String> {
         let mut parts = Vec::new();
         if self.n_censored > 0 {
@@ -233,7 +320,10 @@ impl ActivityGroup {
             parts.push(format!("{} with no value", self.n_missing_value));
         }
         if self.n_unknown_relation > 0 {
-            parts.push(format!("{} with no relation", self.n_unknown_relation));
+            parts.push(format!(
+                "{} with no usable relation",
+                self.n_unknown_relation
+            ));
         }
         if self.n_validity_flagged > 0 {
             parts.push(format!(
@@ -248,9 +338,22 @@ impl ActivityGroup {
         }
         if self.n_potential_duplicate > 0 {
             parts.push(format!(
-                "{} possible duplicates",
-                self.n_potential_duplicate
+                "{} potential duplicate{}{}",
+                self.n_potential_duplicate,
+                if self.n_potential_duplicate == 1 {
+                    ""
+                } else {
+                    "s"
+                },
+                if self.potential_duplicates_in_summary {
+                    " (in summary)"
+                } else {
+                    " (excluded)"
+                }
             ));
+        }
+        if self.n_other_form > 0 {
+            parts.push(format!("{} on another form", self.n_other_form));
         }
         if parts.is_empty() {
             None
@@ -283,6 +386,9 @@ impl Analysis {
     }
 }
 
+/// The reason given for leaving out a potential duplicate.
+pub(crate) const POTENTIAL_DUPLICATE: &str = "potential duplicate";
+
 /// Why a record is left out of its group's summary, or `None` when it is in.
 ///
 /// The summary itself is built with this function, so what a UI says about a
@@ -301,11 +407,59 @@ pub fn exclusion_reason(record: &ActivityRecord, filters: &Filters) -> Option<&'
     if record.data_validity_comment.is_some() && !filters.include_validity_flagged {
         return Some("ChEMBL data-validity warning");
     }
+    if record.potential_duplicate && !filters.include_potential_duplicates {
+        return Some(POTENTIAL_DUPLICATE);
+    }
     None
 }
 
+/// A record behind a group, with its place in the summary.
+pub struct GroupRecord<'a> {
+    pub record: &'a ActivityRecord,
+    /// Why it is left out of the summary; `None` when it is counted.
+    pub excluded: Option<&'static str>,
+}
+
+/// The records behind `group`: those in its summary first, by value.
+pub fn group_records<'a>(
+    group: &ActivityGroup,
+    records: &'a [ActivityRecord],
+    filters: &Filters,
+) -> Vec<GroupRecord<'a>> {
+    let ids: HashSet<i64> = group.activity_ids.iter().copied().collect();
+    let mut rows: Vec<GroupRecord<'a>> = records
+        .iter()
+        .filter(|record| ids.contains(&record.activity_id))
+        .map(|record| GroupRecord {
+            record,
+            excluded: exclusion_reason(record, filters),
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        a.excluded
+            .is_some()
+            .cmp(&b.excluded.is_some())
+            .then_with(|| compare_optional(a.record.value, b.record.value))
+            .then_with(|| a.record.activity_id.cmp(&b.record.activity_id))
+    });
+    rows
+}
+
+/// Ascending, with missing values last.
+pub(crate) fn compare_optional(a: Option<f64>, b: Option<f64>) -> Ordering {
+    match (a, b) {
+        (Some(x), Some(y)) => x.total_cmp(&y),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
+}
+
 /// Apply `filters` to `records`, then group and summarise what is left.
-pub fn analyse(records: &[ActivityRecord], filters: &Filters) -> Analysis {
+///
+/// `compound_id` is the compound being looked at; records measured on any
+/// other form of it are pooled, and counted per group.
+pub fn analyse(records: &[ActivityRecord], compound_id: &str, filters: &Filters) -> Analysis {
     let mut counts = RecordCounts {
         fetched: records.len(),
         ..RecordCounts::default()
@@ -323,10 +477,6 @@ pub fn analyse(records: &[ActivityRecord], filters: &Filters) -> Analysis {
         }
         if !filters.keeps_organism(record.target.organism.as_deref()) {
             counts.excluded_organism += 1;
-            continue;
-        }
-        if filters.exclude_potential_duplicates && record.potential_duplicate {
-            counts.excluded_potential_duplicate += 1;
             continue;
         }
         match filters.censored {
@@ -363,22 +513,16 @@ pub fn analyse(records: &[ActivityRecord], filters: &Filters) -> Analysis {
 
     let mut groups: Vec<ActivityGroup> = buckets
         .into_iter()
-        .map(|(key, records)| build_group(key, &records, filters))
+        .map(|(key, records)| build_group(key, &records, compound_id, filters))
         .collect();
 
     // Most-measured groups first; within equal n, the more potent median.
     groups.sort_by(|a, b| {
-        b.n_exact
-            .cmp(&a.n_exact)
-            .then_with(|| match (&a.summary, &b.summary) {
-                (Some(x), Some(y)) => x
-                    .median
-                    .partial_cmp(&y.median)
-                    .unwrap_or(std::cmp::Ordering::Equal),
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (None, None) => std::cmp::Ordering::Equal,
-            })
+        // By the n on show, then the lowest median.
+        let n = |g: &ActivityGroup| g.summary.as_ref().map_or(0, |s| s.n);
+        let median = |g: &ActivityGroup| g.summary.as_ref().map(|s| s.median);
+        n(b).cmp(&n(a))
+            .then_with(|| compare_optional(median(a), median(b)))
             .then_with(|| a.key.cmp(&b.key))
     });
 
@@ -392,13 +536,19 @@ pub fn analyse(records: &[ActivityRecord], filters: &Filters) -> Analysis {
     }
 }
 
-fn build_group(key: GroupKey, records: &[&ActivityRecord], filters: &Filters) -> ActivityGroup {
+fn build_group(
+    key: GroupKey,
+    records: &[&ActivityRecord],
+    compound_id: &str,
+    filters: &Filters,
+) -> ActivityGroup {
     let mut exact_values: Vec<f64> = Vec::new();
     let mut censored_values: Vec<CensoredValue> = Vec::new();
     let mut documents: Vec<&str> = Vec::new();
     let mut activity_ids: Vec<i64> = Vec::with_capacity(records.len());
     let (mut n_exact, mut n_censored, mut n_unknown, mut n_missing) = (0, 0, 0, 0);
-    let (mut n_flagged, mut n_duplicate) = (0, 0);
+    let (mut n_flagged, mut n_duplicate, mut n_other_form) = (0, 0, 0);
+    let (mut left_out_flagged, mut left_out_duplicate) = (false, false);
     let mut year_min: Option<i64> = None;
     let mut year_max: Option<i64> = None;
 
@@ -409,6 +559,10 @@ fn build_group(key: GroupKey, records: &[&ActivityRecord], filters: &Filters) ->
         }
         if record.potential_duplicate {
             n_duplicate += 1;
+        }
+        // Blank means ChEMBL does not say, which is not another form.
+        if !record.molecule_chembl_id.is_empty() && record.molecule_chembl_id != compound_id {
+            n_other_form += 1;
         }
         if let Some(doc) = record.document_chembl_id.as_deref()
             && !documents.contains(&doc)
@@ -435,10 +589,13 @@ fn build_group(key: GroupKey, records: &[&ActivityRecord], filters: &Filters) ->
         match &record.relation {
             Relation::Exact => {
                 n_exact += 1;
-                if exclusion_reason(record, filters).is_none()
-                    && let Some(value) = record.value
-                {
-                    exact_values.push(value);
+                if exclusion_reason(record, filters).is_none() {
+                    exact_values.extend(record.value);
+                } else {
+                    left_out_flagged |=
+                        record.data_validity_comment.is_some() && !filters.include_validity_flagged;
+                    left_out_duplicate |=
+                        record.potential_duplicate && !filters.include_potential_duplicates;
                 }
             }
             relation if relation.is_censored() => {
@@ -457,17 +614,23 @@ fn build_group(key: GroupKey, records: &[&ActivityRecord], filters: &Filters) ->
     censored_values.sort_by(|a, b| {
         a.relation
             .cmp(&b.relation)
-            .then_with(|| match (a.value, b.value) {
-                (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (None, None) => std::cmp::Ordering::Equal,
-            })
+            .then_with(|| compare_optional(a.value, b.value))
     });
+
+    let scale = Scale::for_values(&key.standard_type, key.units.as_deref(), &exact_values);
+    let summary = ValueSummary::from_values(&exact_values, scale);
+    let no_summary_because = match (left_out_duplicate, left_out_flagged) {
+        _ if summary.is_some() => None,
+        (true, true) => Some(NoSummary::OnlyDuplicatesOrFlagged),
+        (true, false) => Some(NoSummary::OnlyDuplicates),
+        (false, true) => Some(NoSummary::OnlyFlagged),
+        (false, false) => Some(NoSummary::NoExactValues),
+    };
 
     ActivityGroup {
         key,
-        summary: ValueSummary::from_values(&exact_values),
+        summary,
+        no_summary_because,
         n_records: records.len(),
         n_exact,
         n_censored,
@@ -475,7 +638,9 @@ fn build_group(key: GroupKey, records: &[&ActivityRecord], filters: &Filters) ->
         n_missing_value: n_missing,
         n_validity_flagged: n_flagged,
         n_potential_duplicate: n_duplicate,
+        n_other_form,
         validity_flagged_in_summary: filters.include_validity_flagged,
+        potential_duplicates_in_summary: filters.include_potential_duplicates,
         censored_values,
         documents: documents.len(),
         year_range: match (year_min, year_max) {
@@ -537,9 +702,31 @@ fn build_notes(counts: &RecordCounts, groups: &[ActivityGroup], filters: &Filter
     }
 
     let duplicates: usize = groups.iter().map(|g| g.n_potential_duplicate).sum();
-    if duplicates > 0 && !filters.exclude_potential_duplicates {
+    if duplicates > 0 {
+        notes.push(if filters.include_potential_duplicates {
+            format!("{duplicates} record(s) are marked potential duplicates by ChEMBL and ARE included in the summaries (--include-duplicates).")
+        } else {
+            format!("{duplicates} record(s) are marked potential duplicates by ChEMBL and are excluded from the summaries (--include-duplicates to include).")
+        });
+    }
+
+    let on_scale = |scale: Scale| {
+        groups
+            .iter()
+            .filter_map(|g| g.summary.as_ref())
+            .filter(|s| s.has_spread() && s.scale == scale)
+            .count()
+    };
+    if on_scale(Scale::Log) > 0 {
+        notes.push(
+            "Medians and quartiles of concentrations (Ki, Kd, IC50, EC50, Potency and similar) are calculated on a log scale: halfway between 1 and 10000 is 100."
+                .to_string(),
+        );
+    }
+    let linear = on_scale(Scale::Linear);
+    if linear > 0 {
         notes.push(format!(
-            "{duplicates} record(s) are marked potential duplicates by ChEMBL and still count towards n (--exclude-duplicates to drop them)."
+            "{linear} row(s) are summarised on a linear scale, because their values are not a known concentration type or include a zero or negative."
         ));
     }
 
@@ -577,8 +764,8 @@ fn build_notes(counts: &RecordCounts, groups: &[ActivityGroup], filters: &Filter
 }
 
 /// Linear-interpolation quantile (the "type 7" definition used by R and
-/// NumPy) over an already sorted slice.
-fn quantile(sorted: &[f64], q: f64) -> f64 {
+/// NumPy) over an already sorted slice, interpolating on `scale`.
+fn quantile(sorted: &[f64], q: f64, scale: Scale) -> f64 {
     debug_assert!(!sorted.is_empty());
     if sorted.len() == 1 {
         return sorted[0];
@@ -590,7 +777,7 @@ fn quantile(sorted: &[f64], q: f64) -> f64 {
         return sorted[lower];
     }
     let weight = pos - lower as f64;
-    sorted[lower] * (1.0 - weight) + sorted[upper] * weight
+    scale.between(sorted[lower], sorted[upper], weight)
 }
 
 #[cfg(test)]
@@ -603,7 +790,7 @@ mod tests {
             activity_types: vec!["ratio".to_string()],
             ..Filters::default()
         };
-        let notes = analyse(&[], &limited).notes.join("\n");
+        let notes = analyse(&[], "CHEMBL941", &limited).notes.join("\n");
         assert!(
             notes.contains("no ratio records") && notes.contains("--activity-type"),
             "{notes}"
@@ -614,7 +801,7 @@ mod tests {
             ..Filters::default()
         };
         assert_eq!(
-            analyse(&[], &all).notes,
+            analyse(&[], "CHEMBL941", &all).notes,
             ["ChEMBL returned no activity records for this compound."]
         );
     }
@@ -658,12 +845,12 @@ mod tests {
 
     #[test]
     fn quantiles_match_the_type_7_definition() {
-        assert_eq!(quantile(&[1.0], 0.5), 1.0);
-        assert_eq!(quantile(&[1.0, 3.0], 0.5), 2.0);
-        assert_eq!(quantile(&[1.0, 2.0, 3.0], 0.5), 2.0);
-        assert_eq!(quantile(&[1.0, 2.0, 3.0, 4.0], 0.25), 1.75);
-        assert_eq!(quantile(&[1.0, 2.0, 3.0, 4.0], 0.75), 3.25);
-        assert_eq!(quantile(&[1.0, 2.0, 3.0, 4.0], 0.5), 2.5);
+        assert_eq!(quantile(&[1.0], 0.5, Scale::Linear), 1.0);
+        assert_eq!(quantile(&[1.0, 3.0], 0.5, Scale::Linear), 2.0);
+        assert_eq!(quantile(&[1.0, 2.0, 3.0], 0.5, Scale::Linear), 2.0);
+        assert_eq!(quantile(&[1.0, 2.0, 3.0, 4.0], 0.25, Scale::Linear), 1.75);
+        assert_eq!(quantile(&[1.0, 2.0, 3.0, 4.0], 0.75, Scale::Linear), 3.25);
+        assert_eq!(quantile(&[1.0, 2.0, 3.0, 4.0], 0.5, Scale::Linear), 2.5);
     }
 
     #[test]
@@ -683,7 +870,7 @@ mod tests {
             mutant(6, " ", 3.0),
             mutant(7, "UNDEFINED MUTATION", 50.0),
         ];
-        let analysis = analyse(&records, &Filters::default());
+        let analysis = analyse(&records, "CHEMBL941", &Filters::default());
         let median = |variant: Option<&str>| {
             analysis
                 .groups
@@ -694,7 +881,9 @@ mod tests {
         };
         assert_eq!(analysis.groups.len(), 4);
         assert_eq!(median(None), Some((3, 3.0)));
-        assert_eq!(median(Some("T315I")), Some((2, 7000.0)));
+        // Halfway on a log scale: the square root of 6000 x 8000.
+        let (n, t315i) = median(Some("T315I")).expect("T315I");
+        assert_eq!((n, t315i.round()), (2, 6928.0));
         assert_eq!(median(Some("Q252H")), Some((1, 24.0)));
         assert_eq!(analysis.targets(), 1, "mutants are not extra targets");
         assert!(
@@ -710,7 +899,7 @@ mod tests {
             record(1, "CHEMBL1862", "B", "IC50", "=", Some(10.0)),
             record(2, "CHEMBL1862", "F", "IC50", "=", Some(1000.0)),
         ];
-        let analysis = analyse(&records, &Filters::default());
+        let analysis = analyse(&records, "CHEMBL941", &Filters::default());
         assert_eq!(
             analysis.groups.len(),
             2,
@@ -729,7 +918,7 @@ mod tests {
             record(3, "CHEMBL1862", "B", "IC50", "=", Some(30.0)),
             record(4, "CHEMBL1862", "B", "EC50", "=", Some(40.0)),
         ];
-        let analysis = analyse(&records, &Filters::default());
+        let analysis = analyse(&records, "CHEMBL941", &Filters::default());
         assert_eq!(analysis.groups.len(), 4);
         let types: Vec<&str> = analysis
             .groups
@@ -746,7 +935,7 @@ mod tests {
         let mut other = record(2, "CHEMBL1862", "B", "IC50", "=", Some(0.5));
         other.units = Some("ug.mL-1".to_string());
         let records = vec![record(1, "CHEMBL1862", "B", "IC50", "=", Some(10.0)), other];
-        let analysis = analyse(&records, &Filters::default());
+        let analysis = analyse(&records, "CHEMBL941", &Filters::default());
         assert_eq!(analysis.groups.len(), 2, "nM and ug/mL must not be pooled");
     }
 
@@ -760,7 +949,7 @@ mod tests {
             activity_types: Vec::new(),
             ..Filters::default()
         };
-        let mut types: Vec<String> = analyse(&records, &all)
+        let mut types: Vec<String> = analyse(&records, "CHEMBL941", &all)
             .groups
             .into_iter()
             .map(|group| group.key.standard_type)
@@ -777,7 +966,7 @@ mod tests {
             record(3, "CHEMBL1862", "B", "IC50", "<", Some(1.0)),
             record(4, "CHEMBL1862", "B", "IC50", ">=", Some(50_000.0)),
         ];
-        let analysis = analyse(&records, &Filters::default());
+        let analysis = analyse(&records, "CHEMBL941", &Filters::default());
         let group = &analysis.groups[0];
         assert_eq!(group.n_records, 4);
         assert_eq!(group.n_exact, 1);
@@ -796,6 +985,7 @@ mod tests {
         ];
         let dropped = analyse(
             &records,
+            "CHEMBL941",
             &Filters {
                 censored: CensoredPolicy::Drop,
                 ..Filters::default()
@@ -807,6 +997,7 @@ mod tests {
 
         let only = analyse(
             &records,
+            "CHEMBL941",
             &Filters {
                 censored: CensoredPolicy::Only,
                 ..Filters::default()
@@ -824,7 +1015,7 @@ mod tests {
             record(2, "CHEMBL1862", "B", "IC50", "=", None),
             record(3, "CHEMBL1862", "B", "IC50", "", None),
         ];
-        let analysis = analyse(&records, &Filters::default());
+        let analysis = analyse(&records, "CHEMBL941", &Filters::default());
         let group = &analysis.groups[0];
         assert_eq!(group.n_missing_value, 2);
         assert_eq!(group.summary.as_ref().map(|s| s.n), Some(1));
@@ -853,7 +1044,7 @@ mod tests {
         }
         records.push(record(99, "CHEMBL2", "B", "Ki", "=", Some(7.0)));
 
-        let analysis = analyse(&records, &Filters::default());
+        let analysis = analyse(&records, "CHEMBL941", &Filters::default());
         let many = analysis
             .groups
             .iter()
@@ -887,7 +1078,7 @@ mod tests {
             flagged,
         ];
 
-        let default = analyse(&records, &Filters::default());
+        let default = analyse(&records, "CHEMBL941", &Filters::default());
         let group = &default.groups[0];
         assert_eq!(group.n_exact, 2, "the record is still counted");
         assert_eq!(group.n_validity_flagged, 1);
@@ -895,12 +1086,187 @@ mod tests {
 
         let included = analyse(
             &records,
+            "CHEMBL941",
             &Filters {
                 include_validity_flagged: true,
                 ..Filters::default()
             },
         );
         assert_eq!(included.groups[0].summary.as_ref().map(|s| s.n), Some(2));
+    }
+
+    #[test]
+    fn potential_duplicates_are_left_out_by_default_and_counted() {
+        let duplicate = ActivityRecord {
+            potential_duplicate: true,
+            ..record(2, "CHEMBL1862", "B", "Ki", "=", Some(1_000.0))
+        };
+        let records = vec![
+            record(1, "CHEMBL1862", "B", "Ki", "=", Some(10.0)),
+            duplicate,
+        ];
+        let default = analyse(&records, "CHEMBL941", &Filters::default());
+        let group = &default.groups[0];
+        assert_eq!((group.n_records, group.n_potential_duplicate), (2, 1));
+        assert_eq!(default.counts.kept, 2, "it is still on show");
+        assert_eq!(
+            group.summary.as_ref().map(|s| (s.n, s.median)),
+            Some((1, 10.0))
+        );
+        let notes = default.notes.join("\n");
+        assert!(notes.contains("--include-duplicates"), "{notes}");
+
+        let included = Filters {
+            include_potential_duplicates: true,
+            ..Filters::default()
+        };
+        assert_eq!(exclusion_reason(&records[1], &included), None);
+        let included = analyse(&records, "CHEMBL941", &included);
+        assert_eq!(included.groups[0].summary.as_ref().map(|s| s.n), Some(2));
+    }
+
+    #[test]
+    fn a_row_without_a_median_says_why() {
+        let duplicate = |id| ActivityRecord {
+            potential_duplicate: true,
+            ..record(id, "CHEMBL1862", "B", "Ki", "=", Some(10.0))
+        };
+        let flagged = |id| ActivityRecord {
+            data_validity_comment: Some("Outside typical range".to_string()),
+            ..record(id, "CHEMBL1862", "B", "Ki", "=", Some(10.0))
+        };
+        let bound = || record(9, "CHEMBL1862", "B", "Ki", ">", Some(10.0));
+        for (records, why) in [
+            (vec![duplicate(1), bound()], NoSummary::OnlyDuplicates),
+            (vec![flagged(1), bound()], NoSummary::OnlyFlagged),
+            (
+                vec![duplicate(1), flagged(2)],
+                NoSummary::OnlyDuplicatesOrFlagged,
+            ),
+            (vec![bound()], NoSummary::NoExactValues),
+        ] {
+            let analysis = analyse(&records, "CHEMBL941", &Filters::default());
+            let group = &analysis.groups[0];
+            assert!(group.summary.is_none());
+            assert_eq!(group.no_summary_because, Some(why));
+        }
+        let analysis = analyse(
+            &[record(1, "CHEMBL1862", "B", "Ki", "=", Some(10.0))],
+            "CHEMBL941",
+            &Filters::default(),
+        );
+        assert_eq!(analysis.groups[0].no_summary_because, None);
+    }
+
+    fn summary_of(standard_type: &str, units: Option<&str>, values: &[f64]) -> ValueSummary {
+        let records: Vec<ActivityRecord> = values
+            .iter()
+            .zip(1..)
+            .map(|(value, id)| ActivityRecord {
+                units: units.map(str::to_string),
+                ..record(id, "CHEMBL1862", "B", standard_type, "=", Some(*value))
+            })
+            .collect();
+        let all = Filters {
+            activity_types: Vec::new(),
+            ..Filters::default()
+        };
+        let analysis = analyse(&records, "CHEMBL941", &all);
+        analysis.groups[0].summary.clone().expect("summary")
+    }
+
+    #[test]
+    fn concentrations_are_summarised_on_a_log_scale() {
+        for kind in ["Ki", "Kd", "IC50", "EC50", "Potency", "MIC", "GI50"] {
+            let summary = summary_of(kind, Some("nM"), &[10_000.0, 1.0]);
+            assert_eq!(summary.scale, Scale::Log, "{kind}");
+            let near = |value: f64, wanted: f64| (value / wanted - 1.0).abs() < 1e-12;
+            assert!(near(summary.median, 100.0), "{kind}: {summary:?}");
+            assert!(near(summary.q1, 10.0) && near(summary.q3, 1_000.0));
+            assert_eq!((summary.min, summary.max), (1.0, 10_000.0));
+        }
+        // Values that are measurements themselves come back unchanged.
+        let odd = summary_of("Ki", Some("nM"), &[3.0, 0.1, 700.0]);
+        assert_eq!(odd.median, 3.0);
+    }
+
+    #[test]
+    fn everything_else_is_summarised_on_a_linear_scale() {
+        for (kind, units, values, median) in [
+            ("Inhibition", Some("%"), [10.0, 90.0], 50.0),
+            ("IC50", Some("%"), [10.0, 90.0], 50.0),
+            ("pIC50", None, [5.0, 9.0], 7.0),
+            ("Log IC50", None, [2.0, 4.0], 3.0),
+            ("Ki", Some("nM"), [0.0, 10.0], 5.0),
+            ("Ki", Some("nM"), [-10.0, 20.0], 5.0),
+        ] {
+            let summary = summary_of(kind, units, &values);
+            assert_eq!(summary.scale, Scale::Linear, "{kind} {values:?}");
+            assert_eq!(summary.median, median, "{kind} {values:?}");
+        }
+    }
+
+    #[test]
+    fn the_scale_is_stated_in_the_notes() {
+        let notes = |values: [f64; 2]| {
+            let records = [1, 2].map(|id| {
+                record(
+                    id,
+                    "CHEMBL1862",
+                    "B",
+                    "Ki",
+                    "=",
+                    Some(values[id as usize - 1]),
+                )
+            });
+            analyse(&records, "CHEMBL941", &Filters::default())
+                .notes
+                .join("\n")
+        };
+        assert!(notes([1.0, 2.0]).contains("log scale"));
+        let linear = notes([0.0, 2.0]);
+        assert!(
+            linear.contains("linear scale") && !linear.contains("log scale"),
+            "{linear}"
+        );
+    }
+
+    #[test]
+    fn records_of_another_form_are_counted_per_row() {
+        let form = |id, molecule: &str| ActivityRecord {
+            molecule_chembl_id: molecule.to_string(),
+            ..record(id, "CHEMBL1862", "B", "Ki", "=", Some(10.0))
+        };
+        // The blank one does not say which form it was, so it is not claimed.
+        let records = vec![form(1, "CHEMBL941"), form(2, "CHEMBL1642"), form(3, "")];
+        let count = |compound: &str| {
+            analyse(&records, compound, &Filters::default()).groups[0].n_other_form
+        };
+        assert_eq!(count("CHEMBL941"), 1);
+        assert_eq!(count("CHEMBL1642"), 1);
+    }
+
+    #[test]
+    fn rows_are_sorted_by_the_n_they_show() {
+        let duplicate = |id| ActivityRecord {
+            potential_duplicate: true,
+            ..record(id, "CHEMBL1", "B", "Ki", "=", Some(5.0))
+        };
+        let records = [
+            // Three exact values, but only one of them is in the median.
+            duplicate(1),
+            duplicate(2),
+            record(3, "CHEMBL1", "B", "Ki", "=", Some(5.0)),
+            record(4, "CHEMBL2", "B", "Ki", "=", Some(50.0)),
+            record(5, "CHEMBL2", "B", "Ki", "=", Some(60.0)),
+        ];
+        let analysis = analyse(&records, "CHEMBL941", &Filters::default());
+        let shown: Vec<usize> = analysis
+            .groups
+            .iter()
+            .map(|g| g.summary.as_ref().map_or(0, |s| s.n))
+            .collect();
+        assert_eq!(shown, [2, 1]);
     }
 
     #[test]
@@ -918,6 +1284,7 @@ mod tests {
         ];
         let analysis = analyse(
             &records,
+            "CHEMBL941",
             &Filters {
                 organism: Some("homo sapiens".to_string()),
                 assay_types: vec![AssayType::Binding],

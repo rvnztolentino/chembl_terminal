@@ -28,20 +28,20 @@ path = "src/main.rs"
 name = "chembl_terminal"
 path = "src/lib.rs"
 
-# Versions pinned to the exact latest stable release at the time of writing
-# (checked against crates.io on 2026-12-29).
+# Ordinary version ranges; Cargo.lock fixes the exact versions, and --locked
+# makes a build use them.
 [dependencies]
 chembl_api = { path = "crates/chembl_api", version = "=0.1.0" }
-clap = { version = "=4.6.10", features = ["derive"] }
-ratatui = { version = "=0.30.2", default-features = false, features = ["crossterm", "layout-cache"] }
-rusqlite = { version = "=0.44.0", features = ["bundled"] }
-serde = { version = "=1.0.230", features = ["derive"] }
-serde_json = "=1.0.157"
-thiserror = "=2.0.27"
-ureq = "=3.6.1"
+clap = { version = "4.6.10", features = ["derive"] }
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "layout-cache"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.27"
+ureq = "3.6.1"
 
 [dev-dependencies]
-tempfile = "=3.27.0"
+tempfile = "3.27.0"
 
 [profile.release]
 opt-level = 2

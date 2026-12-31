@@ -7,11 +7,14 @@ mod support;
 use std::path::Path;
 use std::time::Duration;
 
-use chembl_api::{ActivityRecord, ChemblClient, ClientConfig, Compound, CompoundProperties};
+use chembl_api::{
+    ActivityQuery, ActivityRecord, ChemblClient, ClientConfig, Compound, CompoundProperties,
+};
 use chembl_terminal::analysis::Filters;
-use chembl_terminal::app::{DataSource, Loaded, RunOptions, load_compound};
-use chembl_terminal::cache::Cache;
-use support::{Reply, TestServer, activity_as, filtering_reply};
+use chembl_terminal::app::{DataSource, Loaded, ProteinFetcher, RunOptions, load_compound};
+use chembl_terminal::cache::{Cache, type_set_key};
+use chembl_terminal::uniprot::{UniprotClient, UniprotConfig};
+use support::{Reply, TestServer, activity_as, filtering_reply, fixture};
 
 const DEFAULT_TYPES: [&str; 4] = ["Ki", "Kd", "IC50", "EC50"];
 
@@ -27,7 +30,7 @@ fn client(server: &TestServer) -> ChemblClient {
         max_retries: 0,
         // Two records a page, so a small --max-records really cuts a walk short.
         page_size: 2,
-        ..ClientConfig::default()
+        ..ClientConfig::new("chembl_terminal-tests")
     })
     .expect("client")
 }
@@ -113,6 +116,29 @@ fn asking_for_other_types_in_between_does_not_lose_records() {
         [1, 2, 3, 4],
         "Ki, Kd and EC50 must not vanish"
     );
+}
+
+#[test]
+fn the_cache_key_names_exactly_the_types_that_are_sent() {
+    let server = serve(one_of_each(&["Ki"]));
+    let query = ActivityQuery {
+        standard_types: ["ki", " ratio ", "", "Ratio", "ec50", "pIC50"]
+            .map(str::to_string)
+            .to_vec(),
+        max_records: 10,
+    };
+    client(&server)
+        .activities("CHEMBL941", &query, |_, _| {})
+        .expect("activities");
+    let requests = server.requests();
+    let sent = requests[0]
+        .target
+        .split('&')
+        .find_map(|part| part.strip_prefix("standard_type__in="))
+        .expect("a type filter");
+    let mut sent: Vec<&str> = sent.split("%2C").collect();
+    sent.sort_unstable();
+    assert_eq!(sent.join(","), type_set_key(&query));
 }
 
 #[test]
@@ -418,4 +444,234 @@ fn a_record_that_does_not_name_its_form_is_not_given_the_parent() {
     let text = loaded.warnings.join("\n");
     assert!(text.contains("1 record(s) do not say which form"), "{text}");
     assert!(!text.contains("measured on other forms"), "{text}");
+}
+
+#[test]
+fn fetches_of_different_types_stay_side_by_side() {
+    let server = serve(one_of_each(&["Ki", "Kd", "IC50", "EC50", "Potency"]));
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut cache = cache(dir.path());
+    load("CHEMBL941", &options(&DEFAULT_TYPES), &server, &mut cache);
+    load("CHEMBL941", &options(&["Potency"]), &server, &mut cache);
+
+    let before = activity_requests(&server);
+    let four = load("CHEMBL941", &options(&DEFAULT_TYPES), &server, &mut cache);
+    assert_eq!(ids(&four.records), [1, 2, 3, 4]);
+    let one = load("CHEMBL941", &options(&["Potency"]), &server, &mut cache);
+    assert_eq!(ids(&one.records), [5], "each fetch has its own rows only");
+    assert_eq!(
+        activity_requests(&server),
+        before,
+        "both come from the cache"
+    );
+}
+
+/// A server that knows three compounds called TWIN: two parents and a salt
+/// with the lowest number of all.
+fn twins() -> TestServer {
+    let list: serde_json::Value =
+        serde_json::from_str(&fixture("molecule_by_name_imatinib.json")).expect("fixture");
+    let molecules: Vec<serde_json::Value> = [
+        ("CHEMBL900", "CHEMBL900"),
+        ("CHEMBL7", "CHEMBL900"),
+        ("CHEMBL100", "CHEMBL100"),
+    ]
+    .iter()
+    .map(|(id, parent)| {
+        let mut molecule = list["molecules"][0].clone();
+        molecule["molecule_chembl_id"] = serde_json::json!(id);
+        molecule["pref_name"] = serde_json::json!("TWIN");
+        molecule["molecule_hierarchy"]["parent_chembl_id"] = serde_json::json!(parent);
+        molecule
+    })
+    .collect();
+    let records = vec![activity_as(1, "CHEMBL100", Some("CHEMBL100"), "IC50")];
+    TestServer::start(move |target, _| {
+        if target.contains("/molecule.json") {
+            let mut list = list.clone();
+            list["molecules"] = serde_json::json!(molecules);
+            return Reply::json(list.to_string());
+        }
+        for molecule in &molecules {
+            let id = molecule["molecule_chembl_id"].as_str().unwrap_or_default();
+            if target.contains(&format!("/molecule/{id}.json")) {
+                return Reply::json(molecule.to_string());
+            }
+        }
+        filtering_reply(target, &records)
+    })
+}
+
+#[test]
+fn a_name_with_several_compounds_is_warned_about_on_every_run() {
+    let server = twins();
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut cache = Cache::open(&dir.path().join("cache.sqlite3")).expect("cache");
+    let options = options(&DEFAULT_TYPES);
+    let check = |loaded: &Loaded, run: &str| {
+        assert_eq!(loaded.compound.chembl_id, "CHEMBL100", "{run}");
+        let mut others: Vec<&str> = loaded
+            .other_matches
+            .iter()
+            .map(|c| c.chembl_id.as_str())
+            .collect();
+        others.sort_unstable();
+        assert_eq!(others, ["CHEMBL7", "CHEMBL900"], "{run}");
+        let warnings = loaded.warnings.join("\n");
+        assert!(
+            warnings.contains("matched 3 compounds in ChEMBL; showing CHEMBL100"),
+            "{run}: {warnings}"
+        );
+    };
+
+    check(&load("twin", &options, &server, &mut cache), "online");
+    let before = server.request_count();
+    check(&load("Twin", &options, &server, &mut cache), "cached");
+    assert_eq!(server.request_count(), before, "nothing was asked again");
+
+    let offline = RunOptions {
+        offline: true,
+        ..options.clone()
+    };
+    let loaded = load_compound("twin", &offline, None, Some(&mut cache), |_| {}).expect("offline");
+    check(&loaded, "offline");
+
+    let refresh = RunOptions {
+        refresh: true,
+        ..options
+    };
+    let broken = TestServer::start(|_, _| Reply::status(503, "{}"));
+    check(
+        &load("twin", &refresh, &broken, &mut cache),
+        "after a network failure",
+    );
+}
+
+#[test]
+fn a_cached_name_that_fits_several_compounds_is_chosen_like_a_search() {
+    // Each was looked up by ID, so no search was ever stored.
+    let server = twins();
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut cache = Cache::open(&dir.path().join("cache.sqlite3")).expect("cache");
+    let options = options(&DEFAULT_TYPES);
+    for id in ["CHEMBL7", "CHEMBL900", "CHEMBL100"] {
+        load(id, &options, &server, &mut cache);
+    }
+    let offline = RunOptions {
+        offline: true,
+        ..options
+    };
+    let loaded = load_compound("twin", &offline, None, Some(&mut cache), |_| {}).expect("offline");
+    assert_eq!(
+        loaded.compound.chembl_id, "CHEMBL100",
+        "a parent before a salt, then the lowest number"
+    );
+    let warnings = loaded.warnings.join("\n");
+    assert!(
+        warnings.contains("matched 3 compounds in the cache; showing CHEMBL100"),
+        "{warnings}"
+    );
+}
+
+#[test]
+fn a_cached_name_does_not_stand_in_for_a_search_online() {
+    // Only the salt is cached, and nothing says others share its name.
+    let server = twins();
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut cache = Cache::open(&dir.path().join("cache.sqlite3")).expect("cache");
+    let options = options(&DEFAULT_TYPES);
+    load("CHEMBL7", &options, &server, &mut cache);
+
+    // Offline, or when ChEMBL cannot be reached, it is all there is.
+    let offline = RunOptions {
+        offline: true,
+        ..options.clone()
+    };
+    let loaded = load_compound("twin", &offline, None, Some(&mut cache), |_| {}).expect("offline");
+    assert_eq!(loaded.compound.chembl_id, "CHEMBL7");
+    let broken = TestServer::start(|_, _| Reply::status(503, "{}"));
+    let loaded = load("twin", &options, &broken, &mut cache);
+    assert_eq!(loaded.compound.chembl_id, "CHEMBL7");
+    assert!(loaded.warnings.iter().any(|w| w.contains("reached")));
+
+    let loaded = load("twin", &options, &server, &mut cache);
+    assert_eq!(loaded.compound.chembl_id, "CHEMBL100", "ChEMBL was asked");
+    let warnings = loaded.warnings.join("\n");
+    assert!(warnings.contains("matched 3 compounds"), "{warnings}");
+}
+
+/// Make every insert into `table` fail, as a full disk would.
+fn break_writes(dir: &Path, table: &str) {
+    rusqlite::Connection::open(dir.join("cache.sqlite3"))
+        .and_then(|db| {
+            db.execute_batch(&format!(
+                "CREATE TRIGGER broken_{table} BEFORE INSERT ON {table}
+                 BEGIN SELECT RAISE(FAIL, 'disk is full'); END;"
+            ))
+        })
+        .expect("trigger");
+}
+
+#[test]
+fn a_failed_cache_write_is_a_warning_not_a_lost_result() {
+    for table in ["compound", "compound_alias", "activity", "activity_fetch"] {
+        let server = TestServer::start_with_fixtures();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut cache = Cache::open(&dir.path().join("cache.sqlite3")).expect("cache");
+        break_writes(dir.path(), table);
+        for query in ["imatinib", "CHEMBL941"] {
+            let refresh = RunOptions {
+                refresh: true,
+                ..options(&DEFAULT_TYPES)
+            };
+            let loaded = load(query, &refresh, &server, &mut cache);
+            assert_eq!(loaded.records.len(), 300, "{table}");
+            assert_eq!(loaded.provenance.source, DataSource::Network);
+            let warned = loaded
+                .warnings
+                .iter()
+                .any(|w| w.contains("could not be saved") && w.contains("disk is full"));
+            // Looking up an ID stores no search term.
+            let expected = !(table == "compound_alias" && query == "CHEMBL941");
+            assert_eq!(warned, expected, "{table}, {query}: {:?}", loaded.warnings);
+        }
+        assert_eq!(cache.stats().expect("stats").fetches > 0, {
+            table.starts_with("compound")
+        });
+    }
+}
+
+#[test]
+fn a_failed_protein_write_is_a_warning_not_a_lost_result() {
+    for table in ["target_detail", "target_protein", "protein"] {
+        let server = TestServer::start_with_fixtures();
+        let body = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/uniprot_P00519_P11274.json"),
+        )
+        .expect("fixture");
+        let uniprot_server = TestServer::start(move |_, _| Reply::json(body.clone()));
+        let uniprot = UniprotClient::new(UniprotConfig {
+            base_url: uniprot_server.base_url(),
+            ..UniprotConfig::new("chembl_terminal-tests")
+        })
+        .expect("client");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let cache = Cache::open(&dir.path().join("cache.sqlite3")).expect("cache");
+        break_writes(dir.path(), table);
+        let mut fetcher = ProteinFetcher::new(
+            Some(client(&server)),
+            Some(uniprot),
+            Some(cache),
+            Duration::from_secs(60),
+        );
+        let info = fetcher.load("CHEMBL1862", &[]).expect("the protein");
+        assert_eq!(info.proteins.len(), 1, "{table}");
+        assert!(
+            info.warnings
+                .iter()
+                .any(|w| w.contains("could not be saved") && w.contains("disk is full")),
+            "{table}: {:?}",
+            info.warnings
+        );
+    }
 }

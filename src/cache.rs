@@ -13,14 +13,13 @@ use thiserror::Error;
 
 use crate::uniprot::ProteinEntry;
 use crate::util::now_unix;
-use chembl_api::ActivityQuery;
 use chembl_api::{
-    ActivityRecord, AssayType, Compound, CompoundProperties, Relation, TargetDetail, TargetProtein,
-    TargetRef,
+    ActivityQuery, ActivityRecord, AssayType, Compound, CompoundProperties, DEFAULT_BASE_URL,
+    Relation, TargetDetail, TargetProtein, TargetRef, canonical_standard_type,
 };
 
 /// Bumped whenever the table layout changes; an older file is rebuilt.
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 #[derive(Debug, Error)]
 pub enum CacheError {
@@ -64,6 +63,15 @@ impl FetchStamp {
     pub fn is_fresh(&self, max_age: Duration) -> bool {
         self.age_seconds() <= max_age.as_secs() as i64
     }
+}
+
+/// One cached fetch: the records it stored, and nothing else.
+#[derive(Debug, Clone)]
+pub struct CachedFetch {
+    /// The measurement types that were asked for; see [`type_set_key`].
+    pub type_set: String,
+    pub stamp: FetchStamp,
+    pub records: Vec<ActivityRecord>,
 }
 
 /// A cached compound with its own timestamp.
@@ -162,12 +170,28 @@ impl Cache {
                  fetched_at       INTEGER NOT NULL
              );
              CREATE TABLE IF NOT EXISTS compound_alias (
-                 query_key  TEXT PRIMARY KEY,
-                 chembl_id  TEXT NOT NULL,
-                 fetched_at INTEGER NOT NULL
+                 query_key   TEXT PRIMARY KEY,
+                 chembl_id   TEXT NOT NULL,
+                 -- JSON array of the other compounds the search matched.
+                 other_ids   TEXT NOT NULL,
+                 fetched_at  INTEGER NOT NULL
+             );
+             -- Each fetch owns its rows: replacing one deletes them with it, and
+             -- AUTOINCREMENT never hands an old ID to a new fetch.
+             CREATE TABLE IF NOT EXISTS activity_fetch (
+                 fetch_id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                 molecule_chembl_id TEXT NOT NULL,
+                 type_set           TEXT NOT NULL,
+                 fetched_at         INTEGER NOT NULL,
+                 chembl_release     TEXT,
+                 total_count        INTEGER,
+                 stored_records     INTEGER NOT NULL,
+                 complete           INTEGER NOT NULL,
+                 UNIQUE (molecule_chembl_id, type_set)
              );
              CREATE TABLE IF NOT EXISTS activity (
-                 queried_chembl_id         TEXT NOT NULL,
+                 fetch_id                  INTEGER NOT NULL
+                     REFERENCES activity_fetch (fetch_id) ON DELETE CASCADE,
                  activity_id               INTEGER NOT NULL,
                  molecule_chembl_id        TEXT NOT NULL,
                  parent_molecule_chembl_id TEXT,
@@ -190,8 +214,7 @@ impl Cache {
                  activity_comment          TEXT,
                  document_chembl_id        TEXT,
                  document_year             INTEGER,
-                 fetched_at                INTEGER NOT NULL,
-                 PRIMARY KEY (queried_chembl_id, activity_id)
+                 PRIMARY KEY (fetch_id, activity_id)
              );
              CREATE TABLE IF NOT EXISTS target_detail (
                  target_chembl_id TEXT PRIMARY KEY,
@@ -218,16 +241,6 @@ impl Cache {
                  sequence        TEXT NOT NULL,
                  uniprot_release TEXT,
                  fetched_at      INTEGER NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS activity_fetch (
-                 molecule_chembl_id TEXT NOT NULL,
-                 type_set           TEXT NOT NULL,
-                 fetched_at         INTEGER NOT NULL,
-                 chembl_release     TEXT,
-                 total_count        INTEGER,
-                 stored_records     INTEGER NOT NULL,
-                 complete           INTEGER NOT NULL,
-                 PRIMARY KEY (molecule_chembl_id, type_set)
              );",
         )?;
         self.conn
@@ -242,33 +255,62 @@ impl Cache {
         compound: &Compound,
         chembl_release: Option<&str>,
     ) -> Result<(), CacheError> {
-        let properties_json =
-            serde_json::to_string(&compound.properties).unwrap_or_else(|_| "{}".to_string());
-        self.conn.execute(
-            "INSERT INTO compound
-                 (chembl_id, pref_name, molecule_type, max_phase, parent_chembl_id,
-                  properties_json, chembl_release, fetched_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT(chembl_id) DO UPDATE SET
-                 pref_name = excluded.pref_name,
-                 molecule_type = excluded.molecule_type,
-                 max_phase = excluded.max_phase,
-                 parent_chembl_id = excluded.parent_chembl_id,
-                 properties_json = excluded.properties_json,
-                 chembl_release = excluded.chembl_release,
+        insert_compound(&self.conn, compound, chembl_release)
+    }
+
+    /// Remember what a search term resolved to, and every other compound it
+    /// matched, so that a cached answer can say the term was ambiguous too.
+    pub fn put_search(
+        &mut self,
+        query: &str,
+        chosen: &Compound,
+        others: &[Compound],
+    ) -> Result<(), CacheError> {
+        let other_ids: Vec<&str> = others.iter().map(|c| c.chembl_id.as_str()).collect();
+        let other_ids = serde_json::to_string(&other_ids).unwrap_or_else(|_| "[]".to_string());
+        let tx = self.conn.transaction()?;
+        for compound in std::iter::once(chosen).chain(others) {
+            insert_compound(&tx, compound, None)?;
+        }
+        tx.execute(
+            "INSERT INTO compound_alias (query_key, chembl_id, other_ids, fetched_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(query_key) DO UPDATE SET
+                 chembl_id = excluded.chembl_id,
+                 other_ids = excluded.other_ids,
                  fetched_at = excluded.fetched_at",
-            params![
-                compound.chembl_id,
-                compound.pref_name,
-                compound.molecule_type,
-                compound.max_phase,
-                compound.parent_chembl_id,
-                properties_json,
-                chembl_release,
-                now_unix(),
-            ],
+            params![alias_key(query), chosen.chembl_id, other_ids, now_unix()],
         )?;
+        tx.commit()?;
         Ok(())
+    }
+
+    /// What an earlier search for `query` resolved to, and the other compounds
+    /// it matched.
+    pub fn find_search(
+        &self,
+        query: &str,
+    ) -> Result<Option<(CachedCompound, Vec<Compound>)>, CacheError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT chembl_id, other_ids FROM compound_alias WHERE query_key = ?1",
+                params![alias_key(query)],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        let Some((chosen, other_ids)) = row else {
+            return Ok(None);
+        };
+        let Some(chosen) = self.get_compound(&chosen)? else {
+            return Ok(None);
+        };
+        let other_ids: Vec<String> = serde_json::from_str(&other_ids).unwrap_or_default();
+        let mut others = Vec::with_capacity(other_ids.len());
+        for id in other_ids {
+            others.extend(self.get_compound(&id)?.map(|cached| cached.compound));
+        }
+        Ok(Some((chosen, others)))
     }
 
     pub fn get_compound(&self, chembl_id: &str) -> Result<Option<CachedCompound>, CacheError> {
@@ -302,67 +344,30 @@ impl Cache {
         Ok(row)
     }
 
-    /// Find a cached compound by its ChEMBL preferred name, ignoring case.
+    /// Every cached compound with this ChEMBL preferred name, ignoring case.
     ///
     /// This lets an offline run answer `chembl imatinib` after an online run
     /// that asked for `CHEMBL941`: the name is the one ChEMBL itself
     /// returned, not a guess.
-    pub fn find_by_pref_name(&self, name: &str) -> Result<Option<CachedCompound>, CacheError> {
-        let id: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT chembl_id FROM compound
-                 WHERE pref_name IS NOT NULL AND pref_name = ?1 COLLATE NOCASE
-                 ORDER BY chembl_id LIMIT 1",
-                params![name.trim()],
-                |row| row.get(0),
-            )
-            .optional()?;
-        match id {
-            Some(id) => self.get_compound(&id),
-            None => Ok(None),
-        }
-    }
-
-    /// The cached compound a name stands for, either because it was searched
-    /// before or because it is ChEMBL's own preferred name.
-    pub fn find_by_name(&self, name: &str) -> Result<Option<CachedCompound>, CacheError> {
-        if let Some(id) = self.resolve_alias(name)?
-            && let Some(cached) = self.get_compound(&id)?
-        {
-            return Ok(Some(cached));
-        }
-        self.find_by_pref_name(name)
-    }
-
-    /// Remember that a search term resolved to a ChEMBL ID.
-    pub fn put_alias(&self, query: &str, chembl_id: &str) -> Result<(), CacheError> {
-        self.conn.execute(
-            "INSERT INTO compound_alias (query_key, chembl_id, fetched_at)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(query_key) DO UPDATE SET
-                 chembl_id = excluded.chembl_id,
-                 fetched_at = excluded.fetched_at",
-            params![alias_key(query), chembl_id, now_unix()],
+    pub fn find_by_pref_name(&self, name: &str) -> Result<Vec<CachedCompound>, CacheError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT chembl_id FROM compound WHERE pref_name = ?1 COLLATE NOCASE
+             ORDER BY chembl_id",
         )?;
-        Ok(())
-    }
-
-    pub fn resolve_alias(&self, query: &str) -> Result<Option<String>, CacheError> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT chembl_id FROM compound_alias WHERE query_key = ?1",
-                params![alias_key(query)],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?)
+        let ids = stmt
+            .query_map(params![name.trim()], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        let mut found = Vec::with_capacity(ids.len());
+        for id in ids {
+            found.extend(self.get_compound(&id)?);
+        }
+        Ok(found)
     }
 
     // --------------------------------------------------------------- activities
 
-    /// Replace the cached activities for one molecule. A molecule has one
-    /// cached fetch at a time, so this also drops one of another type set.
+    /// Store a fetch, replacing the earlier one of the same molecule and type
+    /// set. Fetches of other type sets are left alone.
     ///
     /// `molecule_chembl_id` is the ID that was queried. Each record keeps its
     /// own, which differs when a salt form was tested.
@@ -375,20 +380,31 @@ impl Cache {
         complete: bool,
         chembl_release: Option<&str>,
     ) -> Result<(), CacheError> {
-        let fetched_at = now_unix();
         let tx: Transaction<'_> = self.conn.transaction()?;
         {
-            // Rows for this molecule are replaced wholesale, so a record ChEMBL
-            // has withdrawn does not linger in the cache. Every stamp goes with
-            // them: one left behind would vouch for rows that are gone.
+            // The earlier fetch goes with all of its rows, so a record ChEMBL
+            // has withdrawn does not linger in the cache.
+            let type_set = type_set_key(query);
             tx.execute(
-                "DELETE FROM activity WHERE queried_chembl_id = ?1",
-                params![molecule_chembl_id],
+                "DELETE FROM activity_fetch WHERE molecule_chembl_id = ?1 AND type_set = ?2",
+                params![molecule_chembl_id, type_set],
             )?;
             tx.execute(
-                "DELETE FROM activity_fetch WHERE molecule_chembl_id = ?1",
-                params![molecule_chembl_id],
+                "INSERT INTO activity_fetch
+                     (molecule_chembl_id, type_set, fetched_at, chembl_release, total_count,
+                      stored_records, complete)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    molecule_chembl_id,
+                    type_set,
+                    now_unix(),
+                    chembl_release,
+                    total_count,
+                    records.len() as i64,
+                    i64::from(complete),
+                ],
             )?;
+            let fetch_id = tx.last_insert_rowid();
 
             let mut stmt = tx.prepare(
                 "INSERT OR REPLACE INTO activity (
@@ -397,10 +413,9 @@ impl Cache {
                      target_organism, standard_type, standard_relation, standard_value,
                      standard_units, standard_upper_value, standard_text_value, pchembl_value,
                      data_validity_comment, potential_duplicate, activity_comment,
-                     document_chembl_id, document_year, fetched_at, assay_variant_accession,
-                     queried_chembl_id
+                     document_chembl_id, document_year, assay_variant_accession, fetch_id
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-                           ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
+                           ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
             )?;
             for record in records {
                 stmt.execute(params![
@@ -425,111 +440,101 @@ impl Cache {
                     record.activity_comment,
                     record.document_chembl_id,
                     record.document_year,
-                    fetched_at,
                     record.assay_variant_accession,
-                    molecule_chembl_id,
+                    fetch_id,
                 ])?;
             }
-
-            tx.execute(
-                "INSERT INTO activity_fetch
-                     (molecule_chembl_id, type_set, fetched_at, chembl_release, total_count,
-                      stored_records, complete)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    molecule_chembl_id,
-                    query.type_set_key(),
-                    fetched_at,
-                    chembl_release,
-                    total_count,
-                    records.len() as i64,
-                    i64::from(complete),
-                ],
-            )?;
         }
         tx.commit()?;
         Ok(())
     }
 
-    /// The stamp for a cached fetch, if there is one.
-    pub fn activity_stamp(
-        &self,
-        molecule_chembl_id: &str,
-        query: &ActivityQuery,
-    ) -> Result<Option<FetchStamp>, CacheError> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT fetched_at, chembl_release, total_count, stored_records, complete
-                 FROM activity_fetch WHERE molecule_chembl_id = ?1 AND type_set = ?2",
-                params![molecule_chembl_id, query.type_set_key()],
-                |row| {
-                    Ok(FetchStamp {
-                        fetched_at: row.get(0)?,
-                        chembl_release: row.get(1)?,
-                        total_count: row.get(2)?,
-                        stored_records: row.get(3)?,
-                        complete: row.get::<_, i64>(4)? != 0,
-                    })
-                },
-            )
-            .optional()?)
-    }
-
-    /// Find a cached fetch that covers `query`.
-    ///
-    /// An exact match on the requested measurement types is preferred, even an
-    /// incomplete one: see [`FetchStamp::holds_enough`]. Failing
-    /// that, a complete fetch of a *broader* set covers a narrower request —
-    /// the extra records are then filtered out locally and counted, so nothing
-    /// is hidden. A narrower cached fetch never covers a broader request.
+    /// The type set and stamp of the cached fetch that best answers `query`;
+    /// see [`Self::read_fetch`].
     pub fn covering_stamp(
         &self,
         molecule_chembl_id: &str,
         query: &ActivityQuery,
     ) -> Result<Option<(String, FetchStamp)>, CacheError> {
-        let wanted = query.type_set_key();
-        let mut best: Option<(String, FetchStamp)> = None;
+        let found = self.covering_fetch(molecule_chembl_id, query)?;
+        Ok(found.map(|(_, type_set, stamp)| (type_set, stamp)))
+    }
 
+    /// Read the cached fetch that best answers `query`, with its records.
+    ///
+    /// A fetch of the same measurement types answers it, and so does a
+    /// complete fetch of a *broader* set: the extra records are then filtered
+    /// out locally and counted, so nothing is hidden. A narrower fetch never
+    /// does. Of those holding enough (see [`FetchStamp::holds_enough`]) the
+    /// newest wins; failing that, a partial fetch of the same types.
+    pub fn read_fetch(
+        &self,
+        molecule_chembl_id: &str,
+        query: &ActivityQuery,
+    ) -> Result<Option<CachedFetch>, CacheError> {
+        // One transaction, so another run cannot replace the fetch between
+        // reading its stamp and reading its rows.
+        let snapshot = self.conn.unchecked_transaction()?;
+        let found = match self.covering_fetch(molecule_chembl_id, query)? {
+            Some((fetch_id, type_set, stamp)) => Some(CachedFetch {
+                records: self.fetch_records(fetch_id)?,
+                type_set,
+                stamp,
+            }),
+            None => None,
+        };
+        snapshot.finish()?;
+        Ok(found)
+    }
+
+    fn covering_fetch(
+        &self,
+        molecule_chembl_id: &str,
+        query: &ActivityQuery,
+    ) -> Result<Option<(i64, String, FetchStamp)>, CacheError> {
+        let wanted = type_set_key(query);
         let mut stmt = self.conn.prepare(
-            "SELECT type_set, fetched_at, chembl_release, total_count, stored_records, complete
+            "SELECT fetch_id, type_set, fetched_at, chembl_release, total_count, stored_records,
+                    complete
              FROM activity_fetch WHERE molecule_chembl_id = ?1",
         )?;
         let rows = stmt.query_map(params![molecule_chembl_id], |row| {
             Ok((
-                row.get::<_, String>(0)?,
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
                 FetchStamp {
-                    fetched_at: row.get(1)?,
-                    chembl_release: row.get(2)?,
-                    total_count: row.get(3)?,
-                    stored_records: row.get(4)?,
-                    complete: row.get::<_, i64>(5)? != 0,
+                    fetched_at: row.get(2)?,
+                    chembl_release: row.get(3)?,
+                    total_count: row.get(4)?,
+                    stored_records: row.get(5)?,
+                    complete: row.get::<_, i64>(6)? != 0,
                 },
             ))
         })?;
 
+        // Ranked by: holds enough, then newest, then the types asked for.
+        let mut best = None;
+        let mut best_rank = None;
         for row in rows {
-            let (type_set, stamp) = row?;
-            if type_set == wanted {
-                return Ok(Some((type_set, stamp)));
+            let (fetch_id, type_set, stamp) = row?;
+            let exact = type_set == wanted;
+            if !exact && !(stamp.complete && type_set_covers(&type_set, &wanted)) {
+                continue;
             }
-            if stamp.complete
-                && type_set_covers(&type_set, &wanted)
-                && best
-                    .as_ref()
-                    .is_none_or(|(_, current)| stamp.fetched_at > current.fetched_at)
-            {
-                best = Some((type_set, stamp));
+            let rank = Some((
+                stamp.holds_enough(query.max_records),
+                stamp.fetched_at,
+                exact,
+            ));
+            if rank > best_rank {
+                best_rank = rank;
+                best = Some((fetch_id, type_set, stamp));
             }
         }
         Ok(best)
     }
 
-    /// Read the cached activities fetched for a queried ID, in every form.
-    pub fn get_activities(
-        &self,
-        molecule_chembl_id: &str,
-    ) -> Result<Vec<ActivityRecord>, CacheError> {
+    fn fetch_records(&self, fetch_id: i64) -> Result<Vec<ActivityRecord>, CacheError> {
         let mut stmt = self.conn.prepare(
             "SELECT activity_id, molecule_chembl_id, parent_molecule_chembl_id, assay_chembl_id,
                     assay_type, assay_variant_mutation, target_chembl_id, target_pref_name,
@@ -537,9 +542,9 @@ impl Cache {
                     standard_units, standard_upper_value, standard_text_value, pchembl_value,
                     data_validity_comment, potential_duplicate, activity_comment,
                     document_chembl_id, document_year, assay_variant_accession
-             FROM activity WHERE queried_chembl_id = ?1 ORDER BY activity_id",
+             FROM activity WHERE fetch_id = ?1 ORDER BY activity_id",
         )?;
-        let rows = stmt.query_map(params![molecule_chembl_id], |row| {
+        let rows = stmt.query_map(params![fetch_id], |row| {
             let relation: Option<String> = row.get(10)?;
             Ok(ActivityRecord {
                 activity_id: row.get(0)?,
@@ -828,7 +833,11 @@ pub struct CacheStats {
 
 /// Default cache location: `$XDG_CACHE_HOME/chembl-terminal/chembl.sqlite3`,
 /// or `~/.cache/chembl-terminal/chembl.sqlite3`.
-pub fn default_cache_path() -> Result<PathBuf, CacheError> {
+///
+/// Records from another `api_base`, such as a mirror or a test server, get a
+/// file of their own, so they are never mistaken for ChEMBL's. A path set in
+/// `CHEMBL_TERMINAL_CACHE` is used as it is.
+pub fn default_cache_path(api_base: &str) -> Result<PathBuf, CacheError> {
     if let Some(explicit) = std::env::var_os("CHEMBL_TERMINAL_CACHE")
         && !explicit.is_empty()
     {
@@ -844,12 +853,87 @@ pub fn default_cache_path() -> Result<PathBuf, CacheError> {
             }
         }
     };
-    Ok(base.join("chembl-terminal").join("chembl.sqlite3"))
+    Ok(base.join("chembl-terminal").join(cache_file_name(api_base)))
+}
+
+/// `chembl.sqlite3` for ChEMBL itself. Any other base is named after its
+/// address, made safe for a file name, plus a hash that keeps apart addresses
+/// that then look alike.
+fn cache_file_name(api_base: &str) -> String {
+    if api_base == DEFAULT_BASE_URL {
+        return "chembl.sqlite3".to_string();
+    }
+    let address: String = api_base
+        .split_once("://")
+        .map_or(api_base, |(_, rest)| rest)
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .take(60)
+        .collect();
+    // 64-bit FNV-1a: the standard hasher may change between Rust releases.
+    let hash = api_base.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, b| {
+        (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    });
+    format!("chembl-{address}-{hash:016x}.sqlite3")
+}
+
+fn insert_compound(
+    conn: &Connection,
+    compound: &Compound,
+    chembl_release: Option<&str>,
+) -> Result<(), CacheError> {
+    let properties_json =
+        serde_json::to_string(&compound.properties).unwrap_or_else(|_| "{}".to_string());
+    conn.execute(
+        "INSERT INTO compound
+             (chembl_id, pref_name, molecule_type, max_phase, parent_chembl_id,
+              properties_json, chembl_release, fetched_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(chembl_id) DO UPDATE SET
+             pref_name = excluded.pref_name,
+             molecule_type = excluded.molecule_type,
+             max_phase = excluded.max_phase,
+             parent_chembl_id = excluded.parent_chembl_id,
+             properties_json = excluded.properties_json,
+             chembl_release = excluded.chembl_release,
+             fetched_at = excluded.fetched_at",
+        params![
+            compound.chembl_id,
+            compound.pref_name,
+            compound.molecule_type,
+            compound.max_phase,
+            compound.parent_chembl_id,
+            properties_json,
+            chembl_release,
+            now_unix(),
+        ],
+    )?;
+    Ok(())
 }
 
 /// Cache keys are case-insensitive, so `Imatinib` and `imatinib` share one.
 fn alias_key(query: &str) -> String {
     query.trim().to_lowercase()
+}
+
+/// Names the set of measurement types a query asks ChEMBL for, so that fetches
+/// of different sets are told apart.
+///
+/// Built from the spellings `chembl_api` sends, since ChEMBL answers `Ratio`
+/// and `ratio` differently; `tests/cached_fetches.rs` checks they agree.
+pub fn type_set_key(query: &ActivityQuery) -> String {
+    let mut types: Vec<&str> = query
+        .standard_types
+        .iter()
+        .map(|t| canonical_standard_type(t))
+        .filter(|t| !t.is_empty())
+        .collect();
+    if types.is_empty() {
+        return "ALL".to_string();
+    }
+    types.sort_unstable();
+    types.dedup();
+    types.join(",")
 }
 
 /// True when a stored measurement-type set contains everything `wanted` asks
@@ -916,6 +1000,15 @@ mod tests {
         }
     }
 
+    /// Every record cached for a compound under [`sample_query`].
+    fn stored(cache: &Cache, chembl_id: &str) -> Vec<ActivityRecord> {
+        cache
+            .read_fetch(chembl_id, &sample_query())
+            .expect("load")
+            .expect("a fetch")
+            .records
+    }
+
     fn sample_query() -> ActivityQuery {
         ActivityQuery {
             standard_types: vec!["Ki".into(), "Kd".into(), "IC50".into(), "EC50".into()],
@@ -942,17 +1035,52 @@ mod tests {
             )
             .expect("store");
 
-        let loaded = cache.get_activities("CHEMBL941").expect("load");
+        let loaded = stored(&cache, "CHEMBL941");
         assert_eq!(loaded, records, "cached rows must come back identical");
 
         let stamp = cache
-            .activity_stamp("CHEMBL941", &sample_query())
+            .covering_stamp("CHEMBL941", &sample_query())
             .expect("stamp")
-            .expect("a stamp exists");
+            .expect("a stamp exists")
+            .1;
         assert_eq!(stamp.total_count, Some(2696));
         assert_eq!(stamp.stored_records, 3);
         assert!(stamp.complete);
         assert_eq!(stamp.chembl_release.as_deref(), Some("ChEMBL_37"));
+    }
+
+    #[test]
+    fn type_set_key_is_order_independent() {
+        let a = ActivityQuery {
+            standard_types: vec!["Ki".into(), "IC50".into()],
+            max_records: 10,
+        };
+        let b = ActivityQuery {
+            standard_types: vec!["ic50".into(), "ki".into()],
+            max_records: 10,
+        };
+        assert_eq!(type_set_key(&a), type_set_key(&b));
+        assert_eq!(type_set_key(&a), "IC50,Ki");
+        assert_eq!(
+            type_set_key(&ActivityQuery {
+                standard_types: vec![],
+                max_records: 1
+            }),
+            "ALL"
+        );
+    }
+
+    #[test]
+    fn type_set_key_keeps_the_case_of_types_it_does_not_know() {
+        let key = |kind: &str| {
+            type_set_key(&ActivityQuery {
+                standard_types: vec![kind.into()],
+                max_records: 1,
+            })
+        };
+        assert_eq!(key(" potency "), "Potency");
+        assert_eq!(key("Ratio"), "Ratio");
+        assert_ne!(key("ratio"), key("Ratio"));
     }
 
     #[test]
@@ -975,7 +1103,7 @@ mod tests {
         };
         assert!(
             cache
-                .activity_stamp("CHEMBL941", &other)
+                .covering_stamp("CHEMBL941", &other)
                 .expect("stamp")
                 .is_none(),
             "an all-types fetch must not be served from a four-type fetch"
@@ -1027,38 +1155,99 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_fetch_of_other_types_replaces_the_earlier_one() {
-        let mut cache = Cache::open_in_memory().expect("cache");
-        let other = ActivityQuery {
-            standard_types: vec!["IC50".into(), "Potency".into()],
-            max_records: 5_000,
-        };
-        for query in [&sample_query(), &other] {
-            cache
-                .put_activities(
-                    "CHEMBL941",
-                    query,
-                    &[sample_record(1, "=", Some(40.0))],
-                    Some(1),
-                    true,
-                    None,
-                )
-                .expect("store");
+    /// Store one record numbered `id` as the whole fetch for `types`.
+    fn put(cache: &mut Cache, types: &[&str], id: i64, complete: bool) {
+        cache
+            .put_activities(
+                "CHEMBL941",
+                &types_query(types, 5_000),
+                &[sample_record(id, "=", Some(40.0))],
+                Some(1),
+                complete,
+                None,
+            )
+            .expect("store");
+    }
+
+    fn types_query(types: &[&str], max_records: usize) -> ActivityQuery {
+        ActivityQuery {
+            standard_types: types.iter().map(|t| t.to_string()).collect(),
+            max_records,
         }
-        assert!(
+    }
+
+    /// The IDs of the records that would answer a request.
+    fn answer(cache: &Cache, types: &[&str], max_records: usize) -> Option<Vec<i64>> {
+        cache
+            .read_fetch("CHEMBL941", &types_query(types, max_records))
+            .expect("lookup")
+            .map(|fetch| fetch.records.iter().map(|r| r.activity_id).collect())
+    }
+
+    #[test]
+    fn fetches_of_other_types_are_kept_side_by_side() {
+        let mut cache = Cache::open_in_memory().expect("cache");
+        put(&mut cache, &["Ki", "IC50"], 1, true);
+        put(&mut cache, &["IC50", "Potency"], 2, true);
+        assert_eq!(answer(&cache, &["Ki", "IC50"], 5_000), Some(vec![1]));
+        assert_eq!(answer(&cache, &["IC50", "Potency"], 5_000), Some(vec![2]));
+
+        // Fetching one again replaces its own rows and no others.
+        put(&mut cache, &["Ki", "IC50"], 3, true);
+        assert_eq!(answer(&cache, &["Ki", "IC50"], 5_000), Some(vec![3]));
+        assert_eq!(answer(&cache, &["IC50", "Potency"], 5_000), Some(vec![2]));
+        let stats = cache.stats().expect("stats");
+        assert_eq!((stats.fetches, stats.activities), (2, 2));
+    }
+
+    #[test]
+    fn a_request_is_answered_by_the_newest_fetch_that_holds_enough() {
+        let mut cache = Cache::open_in_memory().expect("cache");
+        put(&mut cache, &["Ki"], 1, true);
+        put(&mut cache, &["Ki", "IC50"], 2, true);
+        let age = |cache: &Cache, types: &str, seconds: i64| {
             cache
-                .covering_stamp("CHEMBL941", &sample_query())
-                .expect("lookup")
-                .is_none(),
-            "its rows are gone, so its stamp must be too"
-        );
-        assert!(
-            cache
-                .covering_stamp("CHEMBL941", &other)
-                .expect("lookup")
-                .is_some()
-        );
+                .conn
+                .execute(
+                    "UPDATE activity_fetch SET fetched_at = ?1 WHERE type_set = ?2",
+                    params![now_unix() - seconds, types],
+                )
+                .expect("aged");
+        };
+        assert_eq!(answer(&cache, &["Ki"], 10), Some(vec![1]), "its own");
+        age(&cache, "Ki", 100);
+        assert_eq!(answer(&cache, &["Ki"], 10), Some(vec![2]), "a newer one");
+
+        // Cut short at one record: enough for a request for one, not for ten.
+        put(&mut cache, &["Ki"], 3, false);
+        age(&cache, "IC50,Ki", 100);
+        assert_eq!(answer(&cache, &["Ki"], 1), Some(vec![3]));
+        assert_eq!(answer(&cache, &["Ki"], 10), Some(vec![2]));
+
+        // On its own, a partial copy is still better than nothing.
+        let mut partial = Cache::open_in_memory().expect("cache");
+        put(&mut partial, &["Ki"], 4, false);
+        assert_eq!(answer(&partial, &["Ki"], 10), Some(vec![4]));
+    }
+
+    #[test]
+    fn every_api_base_but_chembls_own_gets_its_own_file() {
+        assert_eq!(cache_file_name(DEFAULT_BASE_URL), "chembl.sqlite3");
+        let names = [
+            "http://localhost:8080",
+            "http://localhost:8081",
+            "https://example.org/a/b",
+            "https://example.org/a_b",
+        ]
+        .map(cache_file_name);
+        for (i, name) in names.iter().enumerate() {
+            assert!(!names[..i].contains(name) && name != "chembl.sqlite3");
+            assert!(
+                name.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)),
+                "{name}"
+            );
+        }
     }
 
     #[test]
@@ -1082,7 +1271,7 @@ mod tests {
         }
         for queried in ["CHEMBL941", "CHEMBL1642"] {
             assert_eq!(
-                cache.get_activities(queried).expect("load"),
+                stored(&cache, queried),
                 std::slice::from_ref(&salt_record),
                 "{queried}"
             );
@@ -1142,7 +1331,7 @@ mod tests {
             )
             .expect("store");
 
-        let loaded = cache.get_activities("CHEMBL941").expect("load");
+        let loaded = stored(&cache, "CHEMBL941");
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].value, Some(41.0));
     }
@@ -1155,7 +1344,7 @@ mod tests {
         old.execute_batch(
             "CREATE TABLE activity (activity_id INTEGER PRIMARY KEY, molecule_chembl_id TEXT);
              INSERT INTO activity VALUES (1, 'CHEMBL941');
-             PRAGMA user_version = 2;",
+             PRAGMA user_version = 3;",
         )
         .expect("old layout");
         drop(old);
@@ -1166,12 +1355,12 @@ mod tests {
         cache
             .put_activities("CHEMBL941", &sample_query(), &records, Some(1), true, None)
             .expect("store");
-        assert_eq!(cache.get_activities("CHEMBL941").expect("load"), records);
+        assert_eq!(stored(&cache, "CHEMBL941"), records);
     }
 
     #[test]
     fn compounds_and_aliases_round_trip() {
-        let cache = Cache::open_in_memory().expect("cache");
+        let mut cache = Cache::open_in_memory().expect("cache");
         let compound = Compound {
             chembl_id: "CHEMBL941".to_string(),
             pref_name: Some("IMATINIB".to_string()),
@@ -1185,23 +1374,26 @@ mod tests {
                 ..CompoundProperties::default()
             },
         };
+        let salt = Compound {
+            chembl_id: "CHEMBL1642".to_string(),
+            ..compound.clone()
+        };
         cache
-            .put_compound(&compound, Some("ChEMBL_37"))
+            .put_search("Gleevec", &compound, std::slice::from_ref(&salt))
             .expect("store");
-        cache.put_alias("Gleevec", "CHEMBL941").expect("alias");
 
         let cached = cache
             .get_compound("CHEMBL941")
             .expect("load")
             .expect("present");
         assert_eq!(cached.compound, compound);
-        assert_eq!(cached.chembl_release.as_deref(), Some("ChEMBL_37"));
-        assert_eq!(
-            cache.resolve_alias("gleevec").expect("alias").as_deref(),
-            Some("CHEMBL941"),
-            "alias lookup must ignore case"
-        );
-        assert_eq!(cache.resolve_alias("aspirin").expect("alias"), None);
+        let (found, others) = cache
+            .find_search(" gleevec")
+            .expect("search")
+            .expect("the search is found, whatever its case");
+        assert_eq!(found.compound, compound);
+        assert_eq!(others, [salt]);
+        assert!(cache.find_search("aspirin").expect("search").is_none());
     }
 
     #[test]

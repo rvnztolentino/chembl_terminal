@@ -4,7 +4,9 @@
 //! * a descriptive `User-Agent`, which callers set to name their own program,
 //! * one request at a time (no concurrency at all),
 //! * a minimum interval between requests,
-//! * exponential backoff honouring `Retry-After` on 429 and 5xx,
+//! * one wait per retry on 429 and 5xx: `Retry-After`, or else a backoff that
+//!   doubles,
+//! * a smaller page, not the same one again, when ChEMBL is too slow,
 //! * `only=` field selection so ChEMBL sends no more than is used,
 //! * a hard cap on response body size.
 
@@ -22,6 +24,11 @@ pub const DEFAULT_BASE_URL: &str = "https://www.ebi.ac.uk/chembl/api/data";
 
 /// Largest page ChEMBL serves; asking for more is silently capped at 1000.
 pub const MAX_PAGE_SIZE: u32 = 1000;
+
+/// Smallest page [`ChemblClient::activities`] falls back to when ChEMBL is too
+/// slow. Most of a query's time does not depend on the page size, so going
+/// lower would add requests and save little.
+const MIN_PAGE_SIZE: u32 = 250;
 
 /// Cap on a single response body (ChEMBL pages of 1000 activities are ~1 MB).
 const MAX_BODY_BYTES: u64 = 64 * 1024 * 1024;
@@ -70,7 +77,8 @@ pub struct ClientConfig {
     pub max_backoff: Duration,
     /// End-to-end budget for one request, body included.
     pub request_timeout: Duration,
-    /// Activities per request, clamped to 1..=[`MAX_PAGE_SIZE`].
+    /// Activities per request, clamped to 1..=[`MAX_PAGE_SIZE`]. A page that
+    /// takes ChEMBL too long is asked for again at half the size, down to 250.
     pub page_size: u32,
 }
 
@@ -78,19 +86,8 @@ impl ClientConfig {
     /// The default settings, identifying your program to ChEMBL.
     pub fn new(user_agent: impl Into<String>) -> Self {
         Self {
-            user_agent: user_agent.into(),
-            ..Self::default()
-        }
-    }
-}
-
-/// Identifies this crate rather than your program; prefer
-/// [`ClientConfig::new`].
-impl Default for ClientConfig {
-    fn default() -> Self {
-        Self {
             base_url: DEFAULT_BASE_URL.to_string(),
-            user_agent: default_user_agent(),
+            user_agent: user_agent.into(),
             min_request_interval: Duration::from_millis(350),
             max_retries: 3,
             initial_backoff: Duration::from_secs(2),
@@ -99,17 +96,6 @@ impl Default for ClientConfig {
             page_size: MAX_PAGE_SIZE,
         }
     }
-}
-
-/// The fallback agent string, naming this crate and its repository. It cannot
-/// say who is calling, so real programs should set their own.
-pub fn default_user_agent() -> String {
-    format!(
-        "{}/{} (Rust client for the ChEMBL web services; +{})",
-        env!("CARGO_PKG_NAME"),
-        env!("CARGO_PKG_VERSION"),
-        env!("CARGO_PKG_REPOSITORY")
-    )
 }
 
 /// What ChEMBL says about itself, including the release the data came from.
@@ -133,21 +119,6 @@ pub struct ActivityQuery {
 }
 
 impl ActivityQuery {
-    /// A stable key for the requested type set, used to tell cached fetches
-    /// of different type sets apart.
-    ///
-    /// Built from the spellings that are sent, since ChEMBL answers `Ratio`
-    /// and `ratio` differently.
-    pub fn type_set_key(&self) -> String {
-        let mut types = self.sent_types();
-        if types.is_empty() {
-            return "ALL".to_string();
-        }
-        types.sort_unstable();
-        types.dedup();
-        types.join(",")
-    }
-
     /// The types as they go into the request.
     fn sent_types(&self) -> Vec<&str> {
         self.standard_types
@@ -219,11 +190,6 @@ impl ChemblClient {
             },
             last_request: None,
         })
-    }
-
-    /// A client with [`ClientConfig::default`], for quick experiments.
-    pub fn with_defaults() -> Result<Self, ApiError> {
-        Self::new(ClientConfig::default())
     }
 
     /// The base URL in use, without a trailing slash.
@@ -340,6 +306,10 @@ impl ChemblClient {
     /// the records of that form alone. Finding that out costs one more
     /// request.
     ///
+    /// When a page takes ChEMBL too long (HTTP 504, or no answer within
+    /// [`ClientConfig::request_timeout`]), it is asked for again at half the
+    /// size, and the rest of the walk keeps that size.
+    ///
     /// `progress` is called after each page with the records held so far and
     /// ChEMBL's reported total.
     pub fn activities(
@@ -349,7 +319,7 @@ impl ChemblClient {
         mut progress: impl FnMut(usize, Option<i64>),
     ) -> Result<ActivityFetch, ApiError> {
         let id = normalise_chembl_id(molecule_chembl_id)?;
-        let page_size = self.config.page_size.clamp(1, MAX_PAGE_SIZE);
+        let mut page_size = self.config.page_size.clamp(1, MAX_PAGE_SIZE);
 
         let types = query.sent_types();
         let type_filter = if types.is_empty() {
@@ -365,6 +335,8 @@ impl ChemblClient {
         let mut offset = 0usize;
         let mut truncated = false;
         let mut id_field = "parent_molecule_chembl_id";
+        // Time spent waiting to get the current page, at any size.
+        let mut waited = Duration::ZERO;
 
         loop {
             let url = format!(
@@ -377,7 +349,19 @@ impl ChemblClient {
                 offset,
                 encode(ACTIVITY_FIELDS)
             );
-            let page: RawActivityList = self.get_json(&url)?;
+            // The size strictly shrinks towards the minimum, where the normal
+            // retry rules take over, so this cannot go on forever.
+            let can_shrink = page_size > MIN_PAGE_SIZE;
+            let body = match self.get_with_retries(&url, can_shrink, &mut waited) {
+                Ok(body) => body.ok_or_else(|| not_found(&url))?,
+                Err(failure) if failure.too_slow && can_shrink => {
+                    page_size = (page_size / 2).max(MIN_PAGE_SIZE);
+                    continue;
+                }
+                Err(failure) => return Err(failure.error),
+            };
+            waited = Duration::ZERO;
+            let page: RawActivityList = decode(&url, &body)?;
             total_count = page.page_meta.total_count.or(total_count);
 
             let returned = page.activities.len();
@@ -428,13 +412,7 @@ impl ChemblClient {
 
     /// Issue a GET, retrying retryable failures, and decode the JSON body.
     fn get_json<T: serde::de::DeserializeOwned>(&mut self, url: &str) -> Result<T, ApiError> {
-        match self.get_json_opt(url)? {
-            Some(value) => Ok(value),
-            None => Err(ApiError::HttpStatus {
-                status: 404,
-                url: url.to_string(),
-            }),
-        }
+        self.get_json_opt(url)?.ok_or_else(|| not_found(url))
     }
 
     /// As [`Self::get_json`], but a 404 becomes `Ok(None)`.
@@ -442,48 +420,66 @@ impl ChemblClient {
         &mut self,
         url: &str,
     ) -> Result<Option<T>, ApiError> {
-        let body = match self.get_with_retries(url)? {
-            Some(body) => body,
-            None => return Ok(None),
-        };
-        serde_json::from_str(&body)
-            .map(Some)
-            .map_err(|source| ApiError::Decode {
-                url: url.to_string(),
-                source,
-            })
+        let mut waited = Duration::ZERO;
+        match self.get_with_retries(url, false, &mut waited) {
+            Ok(Some(body)) => decode(url, &body).map(Some),
+            Ok(None) => Ok(None),
+            Err(failure) => Err(failure.error),
+        }
     }
 
-    fn get_with_retries(&mut self, url: &str) -> Result<Option<String>, ApiError> {
+    /// `Ok(None)` is a 404. With `stop_when_slow`, a request that took too
+    /// long is handed back instead of being retried unchanged. Every wait is
+    /// added to `waited`.
+    fn get_with_retries(
+        &mut self,
+        url: &str,
+        stop_when_slow: bool,
+        waited: &mut Duration,
+    ) -> Result<Option<String>, Failure> {
         let mut attempt = 0u32;
-        let mut waited = Duration::ZERO;
 
         loop {
             self.pace();
-            match self.get_once(url) {
+            let mut failure = match self.get_once(url) {
                 Ok(outcome) => return Ok(outcome),
-                Err(err) => {
-                    if !err.is_retryable() {
-                        return Err(err);
-                    }
-                    if attempt >= self.config.max_retries {
-                        if let ApiError::HttpStatus { status, .. } = err {
-                            return Err(ApiError::RetriesExhausted {
-                                status,
-                                url: url.to_string(),
-                                attempts: attempt + 1,
-                                waited,
-                            });
-                        }
-                        return Err(err);
-                    }
-                    let delay = self.backoff_for(attempt);
-                    waited += delay;
-                    attempt += 1;
-                    thread::sleep(delay);
-                }
+                Err(failure) => failure,
+            };
+            if !failure.error.is_retryable() {
+                return Err(failure);
             }
+            if stop_when_slow && failure.too_slow {
+                // Another request follows, so a wait ChEMBL asked for counts.
+                if let Some(delay) = failure.retry_after {
+                    self.wait(delay, waited);
+                }
+                return Err(failure);
+            }
+            if attempt >= self.config.max_retries {
+                if let ApiError::HttpStatus { status, .. } = failure.error {
+                    failure.error = ApiError::RetriesExhausted {
+                        status,
+                        url: url.to_string(),
+                        attempts: attempt + 1,
+                        waited: *waited,
+                    };
+                }
+                return Err(failure);
+            }
+            let delay = failure
+                .retry_after
+                .unwrap_or_else(|| self.backoff_for(attempt));
+            self.wait(delay, waited);
+            attempt += 1;
         }
+    }
+
+    /// Sleep for `delay`, capped so a bad `Retry-After` cannot park the
+    /// program for an hour.
+    fn wait(&self, delay: Duration, waited: &mut Duration) {
+        let delay = delay.min(self.config.max_backoff);
+        thread::sleep(delay);
+        *waited += delay;
     }
 
     fn backoff_for(&self, attempt: u32) -> Duration {
@@ -495,7 +491,7 @@ impl ChemblClient {
     }
 
     /// One HTTP exchange. `Ok(None)` is a 404.
-    fn get_once(&mut self, url: &str) -> Result<Option<String>, ApiError> {
+    fn get_once(&mut self, url: &str) -> Result<Option<String>, Failure> {
         self.last_request = Some(Instant::now());
 
         let mut response = self
@@ -503,31 +499,27 @@ impl ChemblClient {
             .get(url)
             .header("Accept", "application/json")
             .call()
-            .map_err(|source| ApiError::Transport {
-                url: url.to_string(),
-                source: Box::new(source),
+            .map_err(|source| Failure {
+                too_slow: matches!(source, ureq::Error::Timeout(_)),
+                retry_after: None,
+                error: ApiError::Transport {
+                    url: url.to_string(),
+                    source: Box::new(source),
+                },
             })?;
 
         let status = response.status().as_u16();
         if status == 404 {
             return Ok(None);
         }
-
-        if status == 429 || status >= 500 {
-            // Honour Retry-After when ChEMBL sends one, capped so a bad header
-            // cannot park the program for an hour.
-            if let Some(delay) = retry_after_delay(response.headers()) {
-                thread::sleep(delay.min(self.config.max_backoff));
-            }
-            return Err(ApiError::HttpStatus {
-                status,
-                url: url.to_string(),
-            });
-        }
         if !(200..300).contains(&status) {
-            return Err(ApiError::HttpStatus {
-                status,
-                url: url.to_string(),
+            return Err(Failure {
+                too_slow: status == 504,
+                retry_after: retry_after_delay(response.headers()),
+                error: ApiError::HttpStatus {
+                    status,
+                    url: url.to_string(),
+                },
             });
         }
 
@@ -537,9 +529,13 @@ impl ChemblClient {
             .limit(MAX_BODY_BYTES)
             .read_to_string()
             .map(Some)
-            .map_err(|source| ApiError::BodyRead {
-                url: url.to_string(),
-                source: Box::new(source),
+            .map_err(|source| Failure {
+                too_slow: matches!(source, ureq::Error::Timeout(_)),
+                retry_after: None,
+                error: ApiError::BodyRead {
+                    url: url.to_string(),
+                    source: Box::new(source),
+                },
             })
     }
 
@@ -552,6 +548,30 @@ impl ChemblClient {
             }
         }
     }
+}
+
+/// Why one request did not work out.
+struct Failure {
+    error: ApiError,
+    /// The answer took too long, here or behind ChEMBL's gateway, so asking
+    /// for less may succeed where asking again would not.
+    too_slow: bool,
+    /// How long ChEMBL asked us to wait, uncapped.
+    retry_after: Option<Duration>,
+}
+
+fn not_found(url: &str) -> ApiError {
+    ApiError::HttpStatus {
+        status: 404,
+        url: url.to_string(),
+    }
+}
+
+fn decode<T: serde::de::DeserializeOwned>(url: &str, body: &str) -> Result<T, ApiError> {
+    serde_json::from_str(body).map_err(|source| ApiError::Decode {
+        url: url.to_string(),
+        source: Box::new(source),
+    })
 }
 
 fn count_skip(skipped: &mut Vec<(SkipReason, usize)>, reason: SkipReason) {
@@ -590,36 +610,46 @@ pub fn looks_like_chembl_id(raw: &str) -> bool {
     normalise_chembl_id(raw).is_ok()
 }
 
-/// Require https, except for a loopback host, which keeps the test server
+/// Require https, except for a loopback host, which keeps a local test server
 /// usable without opening the door to plaintext traffic to the internet.
+///
+/// Returns the URL rebuilt from its parsed parts, without a trailing slash.
 fn validate_base_url(raw: &str) -> Result<String, ApiError> {
-    let trimmed = raw.trim().trim_end_matches('/');
+    let reject = |why| Err(ApiError::InvalidBaseUrl(raw.to_string(), why));
+    let trimmed = raw.trim();
     if trimmed.is_empty() {
+        return reject("the URL is empty");
+    }
+    if trimmed.contains(['?', '#']) {
+        return reject("the URL must not have a query or a fragment");
+    }
+    let Ok(uri) = trimmed.parse::<ureq::http::Uri>() else {
+        return reject("not a valid URL");
+    };
+    let (Some(scheme), Some(authority)) = (uri.scheme_str(), uri.authority()) else {
+        return reject("the URL must start with https://");
+    };
+    if let Some((_, host)) = authority.as_str().rsplit_once('@') {
+        // The part before the @ may be a password, so it is not repeated.
         return Err(ApiError::InvalidBaseUrl(
-            raw.to_string(),
-            "the URL is empty",
+            format!("{scheme}://…@{host}"),
+            "the URL must not contain a user name or password",
         ));
     }
-    if let Some(rest) = trimmed.strip_prefix("https://") {
-        if rest.is_empty() {
-            return Err(ApiError::InvalidBaseUrl(raw.to_string(), "no host"));
-        }
-        return Ok(trimmed.to_string());
+    let host = authority.host();
+    if host.is_empty() {
+        return reject("no host");
     }
-    if let Some(rest) = trimmed.strip_prefix("http://") {
-        let host = rest.split('/').next().unwrap_or("");
-        let hostname = host.split(':').next().unwrap_or("");
-        if matches!(hostname, "localhost" | "127.0.0.1" | "[::1]" | "::1") {
-            return Ok(trimmed.to_string());
-        }
-        return Err(ApiError::InvalidBaseUrl(
-            raw.to_string(),
-            "plain http is allowed only for localhost",
-        ));
+    let loopback = host.eq_ignore_ascii_case("localhost") || matches!(host, "127.0.0.1" | "[::1]");
+    match scheme {
+        "https" => {}
+        "http" if loopback => {}
+        "http" => return reject("plain http is allowed only for localhost"),
+        _ => return reject("the URL must start with https://"),
     }
-    Err(ApiError::InvalidBaseUrl(
-        raw.to_string(),
-        "the URL must start with https://",
+    Ok(format!(
+        "{scheme}://{authority}{}",
+        uri.path().trim_end_matches('/')
     ))
 }
 
@@ -640,17 +670,6 @@ fn encode(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn user_agent_names_the_project_and_its_repository() {
-        let agent = default_user_agent();
-        assert!(agent.starts_with("chembl_api/"), "{agent}");
-        assert!(agent.contains("ChEMBL"), "{agent}");
-        assert!(
-            agent.contains("https://github.com/rvnztolentino/chembl_terminal"),
-            "the agent string must point at the real project: {agent}"
-        );
-    }
 
     #[test]
     fn chembl_ids_are_validated_before_they_reach_a_url() {
@@ -702,39 +721,42 @@ mod tests {
     }
 
     #[test]
-    fn type_set_key_is_order_independent() {
-        let a = ActivityQuery {
-            standard_types: vec!["Ki".into(), "IC50".into()],
-            max_records: 10,
-        };
-        let b = ActivityQuery {
-            standard_types: vec!["ic50".into(), "ki".into()],
-            max_records: 10,
-        };
-        assert_eq!(a.type_set_key(), b.type_set_key());
-        assert_eq!(a.type_set_key(), "IC50,Ki");
-        assert_eq!(
-            ActivityQuery {
-                standard_types: vec![],
-                max_records: 1
-            }
-            .type_set_key(),
-            "ALL"
-        );
+    fn a_base_url_is_judged_by_its_real_host() {
+        for (typed, used) in [
+            ("http://[::1]:8080", "http://[::1]:8080"),
+            ("http://LOCALHOST:1/x/", "http://LOCALHOST:1/x"),
+            ("HTTP://127.0.0.1:8080", "http://127.0.0.1:8080"),
+            (" HTTPS://example.org/api/ ", "https://example.org/api"),
+        ] {
+            assert_eq!(validate_base_url(typed).ok().as_deref(), Some(used));
+        }
+        for bad in [
+            // The host is evil.com; what comes before the @ is a user name.
+            "http://localhost:80@evil.com",
+            "http://localhost@evil.com",
+            "https://user:secret@example.org",
+            "http://localhost.evil.com",
+            "http://[::2]:8080",
+            "http://127.0.0.1.evil.com",
+            "https://",
+            "https://:443",
+            "https:///path",
+            "https://example.org/api?key=1",
+            "https://example.org/api#part",
+            "example.org",
+            "http://localhost\\@evil.com",
+        ] {
+            assert!(validate_base_url(bad).is_err(), "`{bad}` must be refused");
+        }
     }
 
     #[test]
-    fn type_set_key_keeps_the_case_of_types_it_does_not_know() {
-        let key = |kind: &str| {
-            ActivityQuery {
-                standard_types: vec![kind.into()],
-                max_records: 1,
-            }
-            .type_set_key()
-        };
-        assert_eq!(key(" potency "), "Potency");
-        assert_eq!(key("Ratio"), "Ratio");
-        assert_ne!(key("ratio"), key("Ratio"));
+    fn a_password_in_a_refused_url_is_not_repeated() {
+        let error = validate_base_url("https://user:secret@example.org")
+            .expect_err("refused")
+            .to_string();
+        assert!(!error.contains("secret"), "{error}");
+        assert!(error.contains("example.org"), "{error}");
     }
 
     #[test]
@@ -742,7 +764,7 @@ mod tests {
         let client = ClientConfig {
             initial_backoff: Duration::from_secs(2),
             max_backoff: Duration::from_secs(10),
-            ..ClientConfig::default()
+            ..ClientConfig::new("chembl_api-tests")
         };
         let client = ChemblClient::new(client).expect("client");
         assert_eq!(client.backoff_for(0), Duration::from_secs(2));

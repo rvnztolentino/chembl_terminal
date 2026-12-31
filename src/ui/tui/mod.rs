@@ -84,33 +84,19 @@ where
 
     let mut explorer = Explorer::new(loaded, filters);
     let proteins = Arc::new(Mutex::new(proteins));
-    let mut pending: Option<Receiver<ProteinNews>> = None;
+    let mut pending: Vec<PendingProtein> = Vec::new();
 
     while !explorer.quit {
         terminal.draw(|frame| view::draw(frame, &mut explorer))?;
 
         if let Some(request) = explorer.take_protein_request() {
-            pending = Some(start_protein_fetch(Arc::clone(&proteins), request));
+            pending.push(start_protein_fetch(Arc::clone(&proteins), request));
             continue;
         }
 
-        if let Some(news) = &pending {
-            match news.try_recv() {
-                Ok((target, Ok(info))) => {
-                    explorer.put_protein(&target, *info);
-                    pending = None;
-                }
-                Ok((_, Err(message))) => {
-                    explorer.protein_failed(message);
-                    pending = None;
-                }
-                Err(TryRecvError::Empty) => {}
-                Err(TryRecvError::Disconnected) => {
-                    explorer.protein_failed("the lookup stopped unexpectedly");
-                    pending = None;
-                }
-            }
-            // Keep the clock and the arriving answer moving while the user
+        if !pending.is_empty() {
+            collect_proteins(&mut pending, &mut explorer);
+            // Keep the clock and the arriving answers moving while the user
             // presses nothing.
             if !event::poll(TICK)? {
                 continue;
@@ -127,26 +113,51 @@ where
     Ok(Outcome::Quit)
 }
 
-/// The target asked about, and what came back.
-type ProteinNews = (String, Result<Box<ProteinInfo>, String>);
+type ProteinAnswer = Result<Box<ProteinInfo>, String>;
+
+/// A fetch in flight. Each has its own channel, so an answer always reaches
+/// the target it is for, whichever one is on screen by then.
+struct PendingProtein {
+    target_chembl_id: String,
+    answer: Receiver<ProteinAnswer>,
+}
 
 fn start_protein_fetch(
     proteins: Arc<Mutex<ProteinLoad>>,
     request: ProteinRequest,
-) -> Receiver<ProteinNews> {
-    let (sender, receiver) = mpsc::channel();
+) -> PendingProtein {
+    let (sender, answer) = mpsc::channel();
+    let target_chembl_id = request.target_chembl_id.clone();
     // Never joined: if the user quits first, the process simply ends.
     thread::spawn(move || {
-        let target = request.target_chembl_id.clone();
         let result = match proteins.lock() {
             Ok(mut load) => load(&request)
                 .map(Box::new)
                 .map_err(|error| error.to_string()),
             Err(_) => Err("an earlier lookup failed, so no more can be made".to_string()),
         };
-        let _ = sender.send((target, result));
+        let _ = sender.send(result);
     });
-    receiver
+    PendingProtein {
+        target_chembl_id,
+        answer,
+    }
+}
+
+/// Hand over every answer that has arrived and keep the rest.
+fn collect_proteins(pending: &mut Vec<PendingProtein>, explorer: &mut Explorer) {
+    pending.retain(|fetch| {
+        let target = &fetch.target_chembl_id;
+        match fetch.answer.try_recv() {
+            Ok(Ok(info)) => explorer.put_protein(target, *info),
+            Ok(Err(message)) => explorer.protein_failed(target, message),
+            Err(TryRecvError::Empty) => return true,
+            Err(TryRecvError::Disconnected) => {
+                explorer.protein_failed(target, "the lookup stopped unexpectedly");
+            }
+        }
+        false
+    });
 }
 
 /// Show progress until loading ends. `None` means the user quit.

@@ -11,7 +11,7 @@ categories = ["api-bindings", "science"]
 license = "MIT"
 # Only this crate's own MIT code is published. The tests stay in the
 # repository, because their fixtures are ChEMBL data under CC BY-SA 3.0.
-include = ["/src/**/*.rs", "/examples/**/*.rs", "/README.md", "/LICENSE"]
+include = ["/src/**/*.rs", "/examples/**/*.rs", "/README.md", "/CHANGELOG.md", "/LICENSE"]
 
 # Ranges, not `=` pins: an exact pin in a library stops its users from
 # resolving any other version. Cargo.lock still fixes what this repo builds.

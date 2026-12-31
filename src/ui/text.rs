@@ -1,19 +1,43 @@
 //! Plain-text rendering of a [`Report`].
 
-use std::fmt::Write as _;
+use std::fmt;
 
-use crate::analysis::{ActivityGroup, CensoredPolicy, Filters};
+use crate::analysis::{ActivityGroup, CensoredPolicy, Filters, GroupRecord, group_records};
 use crate::app::{DataSource, Report};
-use crate::ui::{RenderOptions, target_label};
+use crate::ui::{RenderOptions, exact_value, target_label};
 use crate::util::{
-    canonical_activity_type, format_age, format_property, format_utc, format_value, truncate,
+    canonical_activity_type, format_age, format_property, format_utc, format_value, printable,
+    truncate,
 };
 use crate::{CITATION_DATABASE, LICENSE_NAME, LICENSE_URL};
 use chembl_api::Compound;
 
+/// The text being built. Everything written goes through [`printable`], so no
+/// name or unit can smuggle control characters into the terminal: only the
+/// line break that ends a `writeln!` is kept.
+struct Page(String);
+
+impl Page {
+    /// What `write!` and `writeln!` call.
+    fn write_fmt(&mut self, text: fmt::Arguments<'_>) -> fmt::Result {
+        let text = text.to_string();
+        let (line, end) = match text.strip_suffix('\n') {
+            Some(line) => (line, "\n"),
+            None => (text.as_str(), ""),
+        };
+        self.0.push_str(&printable(line));
+        self.0.push_str(end);
+        Ok(())
+    }
+
+    fn blank_line(&mut self) {
+        self.0.push('\n');
+    }
+}
+
 /// Render the whole report as text.
 pub fn render(report: &Report, options: &RenderOptions) -> String {
-    let mut out = String::with_capacity(4_096);
+    let mut out = Page(String::with_capacity(4_096));
 
     render_header(&mut out, &report.compound);
     render_provenance(&mut out, report);
@@ -26,10 +50,10 @@ pub fn render(report: &Report, options: &RenderOptions) -> String {
     }
     render_footer(&mut out, report);
 
-    out
+    out.0
 }
 
-fn render_header(out: &mut String, compound: &Compound) {
+fn render_header(out: &mut Page, compound: &Compound) {
     let _ = writeln!(
         out,
         "{}  ·  {}",
@@ -65,10 +89,10 @@ fn render_header(out: &mut String, compound: &Compound) {
         facts.push("no calculated properties in ChEMBL".to_string());
     }
     let _ = writeln!(out, "  {}", facts.join(" · "));
-    out.push('\n');
+    out.blank_line();
 }
 
-fn render_provenance(out: &mut String, report: &Report) {
+fn render_provenance(out: &mut Page, report: &Report) {
     let provenance = &report.provenance;
     let release = provenance
         .chembl_release
@@ -107,7 +131,7 @@ fn render_provenance(out: &mut String, report: &Report) {
     }
 }
 
-fn render_filters(out: &mut String, filters: &Filters) {
+fn render_filters(out: &mut Page, filters: &Filters) {
     let activity_types = if filters.activity_types.is_empty() {
         "all".to_string()
     } else {
@@ -148,16 +172,16 @@ fn render_filters(out: &mut String, filters: &Filters) {
     );
     let _ = writeln!(
         out,
-        "          ChEMBL data-validity warnings: {}  [--include-flagged]   potential duplicates: {}  [--exclude-duplicates]",
+        "          ChEMBL data-validity warnings: {}  [--include-flagged]   potential duplicates: {}  [--include-duplicates]",
         if filters.include_validity_flagged {
             "included in summaries"
         } else {
             "counted, excluded from summaries"
         },
-        if filters.exclude_potential_duplicates {
-            "dropped"
+        if filters.include_potential_duplicates {
+            "included in summaries"
         } else {
-            "kept and counted"
+            "counted, excluded from summaries"
         }
     );
     if filters.censored == CensoredPolicy::Only {
@@ -168,19 +192,19 @@ fn render_filters(out: &mut String, filters: &Filters) {
     }
 }
 
-fn render_warnings(out: &mut String, report: &Report) {
+fn render_warnings(out: &mut Page, report: &Report) {
     if report.warnings.is_empty() {
         return;
     }
-    out.push('\n');
+    out.blank_line();
     for warning in &report.warnings {
         let _ = writeln!(out, "!  {warning}");
     }
 }
 
-fn render_groups(out: &mut String, report: &Report, options: &RenderOptions) {
+fn render_groups(out: &mut Page, report: &Report, options: &RenderOptions) {
     let groups = &report.analysis.groups;
-    out.push('\n');
+    out.blank_line();
 
     if groups.is_empty() {
         let _ = writeln!(
@@ -199,81 +223,22 @@ fn render_groups(out: &mut String, report: &Report, options: &RenderOptions) {
         out,
         "MEDIAN is a summary of n separate '=' measurements, not a measurement. IQR and RANGE show their spread."
     );
-    out.push('\n');
+    let _ = writeln!(
+        out,
+        "MEDIAN and IQR use a log scale for concentrations, and a linear one for everything else."
+    );
+    out.blank_line();
 
     let shown = groups.len().min(options.limit.max(1));
     let rows = &groups[..shown];
 
-    let target_width = rows
-        .iter()
-        .map(|g| target_label(&g.key, usize::MAX).chars().count().min(34))
-        .max()
-        .unwrap_or(10)
-        .max(6);
-    let organism_width = rows
-        .iter()
-        .map(|g| g.key.target.organism_label().chars().count().min(18))
-        .max()
-        .unwrap_or(8)
-        .max(8);
-
-    let _ = writeln!(
-        out,
-        "{:<tw$}  {:<14}  {:<ow$}  {:<5}  {:<6}  {:<6}  {:>4}  {:>10}  {:>21}  {:>21}  FLAGS",
-        "TARGET",
-        "TARGET ID",
-        "ORGANISM",
-        "ASSAY",
-        "TYPE",
-        "UNIT",
-        "N",
-        "MEDIAN",
-        "IQR (Q1–Q3)",
-        "RANGE (min–max)",
-        tw = target_width,
-        ow = organism_width,
-    );
-
-    for group in rows {
-        let summary = group.summary.as_ref();
-        let (n, median, iqr, range) = match summary {
-            Some(s) if s.has_spread() => (
-                s.n.to_string(),
-                format_value(s.median),
-                format!("{} – {}", format_value(s.q1), format_value(s.q3)),
-                format!("{} – {}", format_value(s.min), format_value(s.max)),
-            ),
-            Some(s) => (
-                s.n.to_string(),
-                format_value(s.median),
-                "n=1, no spread".to_string(),
-                format_value(s.min),
-            ),
-            None => (
-                "0".to_string(),
-                "—".to_string(),
-                "no '=' values".to_string(),
-                "—".to_string(),
-            ),
-        };
-
-        let _ = writeln!(
-            out,
-            "{:<tw$}  {:<14}  {:<ow$}  {:<5}  {:<6}  {:<6}  {:>4}  {:>10}  {:>21}  {:>21}  {}",
-            target_label(&group.key, target_width),
-            truncate(&group.key.target.chembl_id, 14),
-            truncate(group.key.target.organism_label(), organism_width),
-            group.key.assay_type.code(),
-            truncate(&canonical_activity_type(&group.key.standard_type), 6),
-            truncate(group.key.units.as_deref().unwrap_or("none"), 6),
-            n,
-            median,
-            iqr,
-            range,
-            flags(group),
-            tw = target_width,
-            ow = organism_width,
-        );
+    let cells: Vec<[String; COLUMNS]> = rows.iter().map(row_cells).collect();
+    let widths = column_widths(&cells, options.width);
+    push_row(out, &HEADINGS.map(str::to_string), &widths);
+    for (group, mut row) in rows.iter().zip(cells) {
+        row[TARGET] = target_label(&group.key, widths[TARGET]);
+        row[ORGANISM] = truncate(&row[ORGANISM], widths[ORGANISM]);
+        push_row(out, &row, &widths);
     }
 
     if groups.len() > shown {
@@ -285,11 +250,120 @@ fn render_groups(out: &mut String, report: &Report, options: &RenderOptions) {
         );
     }
 
-    out.push('\n');
+    out.blank_line();
     let _ = writeln!(
         out,
-        "FLAGS  >n censored records · ?n no relation recorded · ∅n no value recorded · !n ChEMBL data-validity warning · ×n potential duplicate"
+        "FLAGS  >n censored records · ?n relation missing or approximate (~) · ∅n no value recorded · !n ChEMBL data-validity warning · ×n potential duplicate · &n measured on another form, such as a salt"
     );
+}
+
+const COLUMNS: usize = 11;
+const TARGET: usize = 0;
+const ORGANISM: usize = 2;
+const FLAGS: usize = 10;
+/// The columns from here up to FLAGS hold numbers, aligned to the right.
+const FIRST_NUMBER: usize = 6;
+const HEADINGS: [&str; COLUMNS] = [
+    "TARGET",
+    "TARGET ID",
+    "ORGANISM",
+    "ASSAY",
+    "TYPE",
+    "UNIT",
+    "N",
+    "MEDIAN",
+    "IQR (Q1–Q3)",
+    "RANGE (min–max)",
+    "FLAGS",
+];
+/// Widths used when there is room. The names take what they need, up to this.
+const FULL_WIDTHS: [usize; COLUMNS] = [34, 14, 18, 5, 6, 6, 4, 10, 21, 21, 0];
+/// Names are not shortened below this; a narrower terminal wraps the lines.
+const SHORTEST_TARGET: usize = 16;
+const SHORTEST_ORGANISM: usize = 8;
+
+fn row_cells(group: &ActivityGroup) -> [String; COLUMNS] {
+    let (n, median, iqr, range) = match &group.summary {
+        Some(s) if s.has_spread() => (
+            s.n.to_string(),
+            format_value(s.median),
+            format!("{} – {}", format_value(s.q1), format_value(s.q3)),
+            format!("{} – {}", format_value(s.min), format_value(s.max)),
+        ),
+        Some(s) => (
+            s.n.to_string(),
+            format_value(s.median),
+            "n=1, no spread".to_string(),
+            format_value(s.min),
+        ),
+        None => (
+            "0".to_string(),
+            "—".to_string(),
+            group
+                .no_summary_because
+                .map_or("no summary", |why| why.short())
+                .to_string(),
+            "—".to_string(),
+        ),
+    };
+    let key = &group.key;
+    [
+        target_label(key, usize::MAX),
+        truncate(&key.target.chembl_id, 14),
+        key.target.organism_label().to_string(),
+        key.assay_type.code().to_string(),
+        truncate(&canonical_activity_type(&key.standard_type), 6),
+        truncate(key.units.as_deref().unwrap_or("none"), 6),
+        n,
+        median,
+        iqr,
+        range,
+        flags(group),
+    ]
+}
+
+/// The usual widths, or narrower ones when the table would not fit `limit`.
+/// Padding goes first, then the organism and the target are shortened.
+/// Numbers and IDs never are.
+fn column_widths(cells: &[[String; COLUMNS]], limit: Option<usize>) -> [usize; COLUMNS] {
+    let content: [usize; COLUMNS] = std::array::from_fn(|column| {
+        cells
+            .iter()
+            .map(|row| row[column].chars().count())
+            .chain([HEADINGS[column].chars().count()])
+            .max()
+            .unwrap_or(0)
+    });
+    let mut widths = FULL_WIDTHS;
+    for column in [TARGET, ORGANISM] {
+        widths[column] = content[column].min(FULL_WIDTHS[column]);
+    }
+
+    let line = |widths: &[usize; COLUMNS]| {
+        widths[..FLAGS].iter().sum::<usize>() + content[FLAGS] + 2 * (COLUMNS - 1)
+    };
+    let Some(limit) = limit.filter(|&limit| line(&widths) > limit) else {
+        return widths;
+    };
+    for column in 0..FLAGS {
+        widths[column] = widths[column].min(content[column]);
+    }
+    for (column, shortest) in [(ORGANISM, SHORTEST_ORGANISM), (TARGET, SHORTEST_TARGET)] {
+        let excess = line(&widths).saturating_sub(limit);
+        let spare = widths[column].saturating_sub(shortest);
+        widths[column] -= excess.min(spare);
+    }
+    widths
+}
+
+fn push_row(out: &mut Page, cells: &[String; COLUMNS], widths: &[usize; COLUMNS]) {
+    for (column, (cell, &width)) in cells.iter().zip(widths).enumerate() {
+        let _ = match column {
+            FLAGS => writeln!(out, "{cell}"),
+            FIRST_NUMBER.. => write!(out, "{cell:>width$}  "),
+            _ => write!(out, "{cell:<width$}  "),
+        };
+    }
 }
 
 /// The compact FLAGS column, shared with the interactive explorer.
@@ -310,10 +384,13 @@ pub(crate) fn flags(group: &ActivityGroup) -> String {
     if group.n_potential_duplicate > 0 {
         parts.push(format!("×{}", group.n_potential_duplicate));
     }
+    if group.n_other_form > 0 {
+        parts.push(format!("&{}", group.n_other_form));
+    }
     parts.join(" ")
 }
 
-fn render_notes(out: &mut String, report: &Report) {
+fn render_notes(out: &mut Page, report: &Report) {
     if report.analysis.notes.is_empty() {
         return;
     }
@@ -323,13 +400,13 @@ fn render_notes(out: &mut String, report: &Report) {
     }
 }
 
-fn render_records(out: &mut String, report: &Report, options: &RenderOptions) {
-    out.push('\n');
+fn render_records(out: &mut Page, report: &Report, options: &RenderOptions) {
+    out.blank_line();
     let _ = writeln!(out, "Individual records (the measurements themselves)");
 
     let shown_groups = report.analysis.groups.len().min(options.limit.max(1));
     for group in &report.analysis.groups[..shown_groups] {
-        out.push('\n');
+        out.blank_line();
         let _ = writeln!(
             out,
             "  {} [{}] · assay {} · {} · {}",
@@ -342,42 +419,53 @@ fn render_records(out: &mut String, report: &Report, options: &RenderOptions) {
         if let Some(note) = group.missing_note() {
             let _ = writeln!(out, "  caveats: {note}");
         }
-        let ids: Vec<i64> = group
-            .activity_ids
-            .iter()
-            .copied()
-            .take(options.records_per_group)
-            .collect();
-        let _ = writeln!(
-            out,
-            "  activity_id(s): {}{}",
-            ids.iter()
-                .map(|id| id.to_string())
-                .collect::<Vec<_>>()
-                .join(", "),
-            if group.activity_ids.len() > ids.len() {
-                format!(", … ({} total)", group.activity_ids.len())
-            } else {
-                String::new()
-            }
-        );
-        if !group.censored_values.is_empty() {
-            let listed: Vec<String> = group
-                .censored_values
-                .iter()
-                .take(options.records_per_group)
-                .map(|c| match c.value {
-                    Some(value) => format!("{} {}", c.relation.symbol(), format_value(value)),
-                    None => format!("{} (no value)", c.relation.symbol()),
-                })
-                .collect();
-            let _ = writeln!(out, "  censored: {}", listed.join(", "));
+        let records = group_records(group, &report.records, &report.analysis.filters);
+        for row in records.iter().take(options.records_per_group) {
+            let _ = writeln!(out, "    {}", record_line(row));
+        }
+        let hidden = records.len().saturating_sub(options.records_per_group);
+        if hidden > 0 {
+            let _ = writeln!(
+                out,
+                "    … {hidden} more record(s) not shown (--json --show-records lists all)"
+            );
         }
     }
 }
 
-fn render_footer(out: &mut String, report: &Report) {
-    out.push('\n');
+/// One measurement as ChEMBL reports it, and why it was left out, if it was.
+fn record_line(row: &GroupRecord<'_>) -> String {
+    let record = row.record;
+    let mut value = exact_value(record);
+    if record.value.is_some() {
+        value = format!("{value} {}", record.units.as_deref().unwrap_or("(no unit)"));
+    }
+    let mut parts = vec![
+        value,
+        record
+            .document_year
+            .map_or("year not recorded".to_string(), |year| year.to_string()),
+        format!("activity {}", record.activity_id),
+        format!(
+            "assay {}",
+            record.assay_chembl_id.as_deref().unwrap_or("not recorded")
+        ),
+        match record.molecule_chembl_id.as_str() {
+            "" => "tested form not recorded".to_string(),
+            form => format!("tested as {form}"),
+        },
+    ];
+    if let Some(pchembl) = record.pchembl_value {
+        parts.push(format!("pChEMBL {pchembl}"));
+    }
+    if let Some(reason) = row.excluded {
+        parts.push(format!("left out: {reason}"));
+    }
+    parts.join(" · ")
+}
+
+fn render_footer(out: &mut Page, report: &Report) {
+    out.blank_line();
     let release = report
         .provenance
         .chembl_release
@@ -434,7 +522,7 @@ mod tests {
     }
 
     fn report_from(records: Vec<ActivityRecord>) -> Report {
-        let analysis: Analysis = analyse(&records, &Filters::default());
+        let analysis: Analysis = analyse(&records, "CHEMBL941", &Filters::default());
         assert_eq!(analysis.counts.fetched, records.len());
         Report {
             query: "imatinib".to_string(),
@@ -459,6 +547,7 @@ mod tests {
                 skipped: Vec::new(),
             },
             analysis,
+            records,
             provenance: Provenance {
                 source: DataSource::Network,
                 api_base: "https://www.ebi.ac.uk/chembl/api/data".to_string(),
@@ -505,7 +594,7 @@ mod tests {
             "--organism",
             "--censored",
             "--include-flagged",
-            "--exclude-duplicates",
+            "--include-duplicates",
         ] {
             assert!(
                 text.contains(expected),
@@ -527,6 +616,210 @@ mod tests {
         assert!(text.contains(">1"), "censored count missing:\n{text}");
         assert!(text.contains("∅1"), "missing-value count missing:\n{text}");
         assert!(text.contains("no numeric value"), "{text}");
+    }
+
+    #[test]
+    fn show_records_prints_each_measurement_exactly() {
+        let full = ActivityRecord {
+            molecule_chembl_id: "CHEMBL1642".to_string(),
+            assay_chembl_id: Some("CHEMBL846551".to_string()),
+            pchembl_value: Some(7.36),
+            ..record(101, "=", Some(43.651_58))
+        };
+        let duplicate = ActivityRecord {
+            potential_duplicate: true,
+            ..record(102, "=", Some(50.0))
+        };
+        let sparse = ActivityRecord {
+            molecule_chembl_id: String::new(),
+            units: Some("nM".to_string()),
+            document_year: None,
+            ..record(103, "", None)
+        };
+        let records = vec![full, duplicate, sparse, record(104, ">", Some(10_000.0))];
+        let options = RenderOptions {
+            show_records: true,
+            ..RenderOptions::default()
+        };
+        let text = render(&report_from(records), &options);
+        for expected in [
+            "= 43.65158 nM · 2003 · activity 101 · assay CHEMBL846551 · tested as CHEMBL1642 · pChEMBL 7.36\n",
+            "= 50 nM · 2003 · activity 102 · assay not recorded · tested as CHEMBL941 · left out: potential duplicate\n",
+            "no value · year not recorded · activity 103 · assay not recorded · tested form not recorded · left out: no value recorded\n",
+            "> 10000 nM · 2003 · activity 104 · assay not recorded · tested as CHEMBL941 · left out: a bound, not an exact value\n",
+        ] {
+            assert!(text.contains(expected), "`{expected}` missing:\n{text}");
+        }
+    }
+
+    #[test]
+    fn show_records_says_how_many_are_hidden() {
+        let records = (1..=13)
+            .map(|id| record(id, "=", Some(id as f64)))
+            .collect();
+        let options = RenderOptions {
+            show_records: true,
+            ..RenderOptions::default()
+        };
+        let text = render(&report_from(records), &options);
+        assert_eq!(text.matches(" · activity ").count(), 10, "{text}");
+        assert!(text.contains("3 more record(s) not shown"), "{text}");
+    }
+
+    #[test]
+    fn a_row_of_only_duplicates_shows_no_median_and_says_why() {
+        let duplicate = ActivityRecord {
+            potential_duplicate: true,
+            ..record(1, "=", Some(50.0))
+        };
+        let text = render(&report_from(vec![duplicate]), &RenderOptions::default());
+        let row = text
+            .lines()
+            .find(|line| line.starts_with("Tyrosine"))
+            .expect("the row");
+        assert!(
+            row.contains("only duplicates") && !row.contains("50.0"),
+            "{row}"
+        );
+        assert!(row.contains("×1"), "{row}");
+    }
+
+    #[test]
+    fn records_of_another_form_are_counted_in_the_row() {
+        let salt = ActivityRecord {
+            molecule_chembl_id: "CHEMBL1642".to_string(),
+            ..record(2, "=", Some(60.0))
+        };
+        let text = render(
+            &report_from(vec![record(1, "=", Some(40.0)), salt]),
+            &RenderOptions::default(),
+        );
+        let row = text
+            .lines()
+            .find(|line| line.starts_with("Tyrosine"))
+            .expect("the row");
+        assert!(row.contains("&1"), "{row}");
+        assert!(text.contains("&n measured on another form"), "{text}");
+        assert!(text.contains("log scale"), "{text}");
+    }
+
+    /// Rows with long names, wide numbers and flags.
+    fn wide_report() -> Report {
+        let mut records = vec![
+            record(1, "=", Some(0.000_123)),
+            record(2, "=", Some(123_456_789.0)),
+            record(3, ">", Some(10_000.0)),
+        ];
+        for (id, mutation) in [(4, "T315I"), (5, "E255K")] {
+            records.push(ActivityRecord {
+                assay_variant_mutation: Some(mutation.to_string()),
+                ..record(id, "=", Some(40.0))
+            });
+        }
+        for record in &mut records {
+            record.target.organism = Some("Rattus norvegicus".to_string());
+        }
+        report_from(records)
+    }
+
+    fn table(report: &Report, width: Option<usize>) -> Vec<String> {
+        let options = RenderOptions {
+            width,
+            ..RenderOptions::default()
+        };
+        let text = render(report, &options);
+        let start = text.find("TARGET  ").expect("a table");
+        let lines = text[start..].lines().take_while(|line| !line.is_empty());
+        lines.map(str::to_string).collect()
+    }
+
+    #[test]
+    fn the_table_fits_the_terminal_by_shortening_names_only() {
+        let report = wide_report();
+        let full = table(&report, None);
+        let widest = |lines: &[String]| lines.iter().map(|l| l.chars().count()).max();
+        assert!(widest(&full) > Some(150));
+        assert_eq!(table(&report, Some(300)), full, "there is room for it all");
+
+        for width in [150, 130, 115] {
+            let fitted = table(&report, Some(width));
+            assert!(widest(&fitted) <= Some(width), "{width}: {fitted:#?}");
+            // Everything from the assay type on is a number or a code.
+            let numbers = |line: &String| -> Vec<String> {
+                let cells: Vec<&str> = line.split("  ").filter(|c| !c.is_empty()).collect();
+                cells[3..].iter().map(|c| c.trim().to_string()).collect()
+            };
+            for (short, long) in fitted.iter().zip(&full).skip(1) {
+                assert_eq!(numbers(short), numbers(long), "{width}");
+                assert!(short.contains("CHEMBL1862"), "{short}");
+            }
+            let text = fitted.join("\n");
+            assert!(text.contains("(T315I)") && text.contains("(E255K)"));
+        }
+
+        // Too narrow for the numbers alone: still never cut.
+        let narrow = table(&report, Some(20)).join("\n");
+        assert!(
+            narrow.contains("123456789") || narrow.contains("e8"),
+            "{narrow}"
+        );
+    }
+
+    #[test]
+    fn control_characters_from_the_data_never_reach_the_terminal() {
+        let evil = "a\u{1b}]0;title\u{7}\u{9b}2J\r\nFAKE\tb";
+        let nasty = ActivityRecord {
+            molecule_chembl_id: evil.to_string(),
+            assay_chembl_id: Some(evil.to_string()),
+            assay_variant_mutation: Some(evil.to_string()),
+            units: Some(evil.to_string()),
+            standard_type: "Ki".to_string(),
+            target: TargetRef {
+                chembl_id: evil.to_string(),
+                pref_name: Some(evil.to_string()),
+                organism: Some(evil.to_string()),
+            },
+            ..record(1, "=", Some(40.0))
+        };
+        let clean = report_from(vec![ActivityRecord {
+            standard_type: "Ki".to_string(),
+            molecule_chembl_id: "x".to_string(),
+            assay_variant_mutation: Some("x".to_string()),
+            ..record(1, "=", Some(40.0))
+        }]);
+        let mut report = report_from(vec![nasty]);
+        report.compound.pref_name = Some(evil.to_string());
+        report.compound.molecule_type = Some(evil.to_string());
+        report.compound.properties.full_molformula = Some(evil.to_string());
+        report.provenance.chembl_release = Some(evil.to_string());
+        report.warnings = vec![evil.to_string()];
+        let options = RenderOptions {
+            show_records: true,
+            ..RenderOptions::default()
+        };
+        let text = render(&report, &options);
+        assert!(
+            !text.contains(|c: char| c.is_control() && c != '\n'),
+            "{text:?}"
+        );
+        assert!(!text.lines().any(|line| line.starts_with("FAKE")), "{text}");
+        assert!(text.contains("a\u{fffd}]0;title"), "marked, not hidden");
+        // One line more than the clean report and its blank line: the warning.
+        let lines = render(&clean, &options).lines().count();
+        assert_eq!(text.lines().count(), lines + 2, "{text}");
+    }
+
+    #[test]
+    fn the_question_mark_flag_covers_approximate_values_too() {
+        let text = render(
+            &report_from(vec![record(1, "~", Some(40.0))]),
+            &RenderOptions::default(),
+        );
+        assert!(text.contains("?1"), "{text}");
+        assert!(
+            text.contains("?n relation missing or approximate (~)"),
+            "{text}"
+        );
     }
 
     #[test]

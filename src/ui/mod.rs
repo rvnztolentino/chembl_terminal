@@ -10,6 +10,21 @@ pub mod tui;
 
 use crate::analysis::GroupKey;
 use crate::util::truncate_middle;
+use chembl_api::ActivityRecord;
+
+/// A single measurement with its relation, as ChEMBL reports it: not rounded.
+pub(crate) fn exact_value(record: &ActivityRecord) -> String {
+    let Some(value) = record.value else {
+        return "no value".to_string();
+    };
+    let size = value.abs();
+    let number = if size != 0.0 && !(1e-4..1e12).contains(&size) {
+        format!("{value:e}")
+    } else {
+        value.to_string()
+    };
+    format!("{} {number}", record.relation.symbol())
+}
 
 /// A target's name with its mutant form in brackets, in at most `width`
 /// columns. The name is shortened before the mutant is, since rows can differ
@@ -36,8 +51,9 @@ pub struct RenderOptions {
     pub show_records: bool,
     /// Maximum records printed per group when `show_records` is set.
     pub records_per_group: usize,
-    /// Terminal width used for truncation.
-    pub width: usize,
+    /// Columns the table has to fit. `None`, for output that is not going to a
+    /// terminal, always gives the same layout.
+    pub width: Option<usize>,
 }
 
 impl Default for RenderOptions {
@@ -46,7 +62,7 @@ impl Default for RenderOptions {
             limit: 25,
             show_records: false,
             records_per_group: 10,
-            width: 120,
+            width: None,
         }
     }
 }

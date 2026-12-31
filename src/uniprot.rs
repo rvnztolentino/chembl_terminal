@@ -7,8 +7,8 @@
 //! but not a description, so one request here covers both.
 //!
 //! Politeness matches the ChEMBL client: a descriptive `User-Agent`, one
-//! request at a time, a minimum gap between requests, and backoff on 429 and
-//! 5xx.
+//! request at a time, a minimum gap between requests, and `Retry-After` or
+//! backoff on 429 and 5xx.
 //!
 //! # Licence
 //!
@@ -221,24 +221,28 @@ impl UniprotClient {
             self.pace();
             match self.get_once(url) {
                 Ok(outcome) => return Ok(outcome),
-                Err(err) => {
+                Err((err, retry_after)) => {
                     if !err.is_retryable() || attempt >= self.config.max_retries {
                         return Err(err);
                     }
-                    let factor = 1u32 << attempt.min(16);
-                    thread::sleep(
-                        self.config
-                            .initial_backoff
-                            .saturating_mul(factor)
-                            .min(self.config.max_backoff),
-                    );
+                    // What UniProt asks for, else backoff; capped either way.
+                    let delay = retry_after.unwrap_or_else(|| {
+                        let factor = 1u32 << attempt.min(16);
+                        self.config.initial_backoff.saturating_mul(factor)
+                    });
+                    thread::sleep(delay.min(self.config.max_backoff));
                     attempt += 1;
                 }
             }
         }
     }
 
-    fn get_once(&mut self, url: &str) -> Result<(String, Option<String>), UniprotError> {
+    /// One HTTP exchange. A failure comes with the wait UniProt asked for in
+    /// `Retry-After`, if any.
+    fn get_once(
+        &mut self,
+        url: &str,
+    ) -> Result<(String, Option<String>), (UniprotError, Option<Duration>)> {
         self.last_request = Some(Instant::now());
         let mut response = self
             .agent
@@ -251,17 +255,21 @@ impl UniprotClient {
             .header("Accept-Encoding", "identity")
             .header("Accept", "application/json")
             .call()
-            .map_err(|source| UniprotError::Transport {
-                url: url.to_string(),
-                source: Box::new(source),
+            .map_err(|source| {
+                let error = UniprotError::Transport {
+                    url: url.to_string(),
+                    source: Box::new(source),
+                };
+                (error, None)
             })?;
 
         let status = response.status().as_u16();
         if !(200..300).contains(&status) {
-            return Err(UniprotError::HttpStatus {
+            let error = UniprotError::HttpStatus {
                 status,
                 url: url.to_string(),
-            });
+            };
+            return Err((error, retry_after_delay(response.headers())));
         }
         let release = response
             .headers()
@@ -275,9 +283,12 @@ impl UniprotClient {
             .with_config()
             .limit(MAX_BODY_BYTES)
             .read_to_string()
-            .map_err(|source| UniprotError::Transport {
-                url: url.to_string(),
-                source: Box::new(source),
+            .map_err(|source| {
+                let error = UniprotError::Transport {
+                    url: url.to_string(),
+                    source: Box::new(source),
+                };
+                (error, None)
             })?;
         Ok((body, release))
     }
@@ -290,6 +301,12 @@ impl UniprotClient {
             }
         }
     }
+}
+
+fn retry_after_delay(headers: &ureq::http::HeaderMap) -> Option<Duration> {
+    let value = headers.get("retry-after")?.to_str().ok()?;
+    let seconds: u64 = value.trim().parse().ok()?;
+    Some(Duration::from_secs(seconds))
 }
 
 /// Accept only a plausible UniProt accession, upper-cased.
@@ -311,39 +328,46 @@ pub fn normalise_accession(raw: &str) -> Result<String, UniprotError> {
     }
 }
 
+/// Require https, except for a loopback host, which keeps a local test server
+/// usable without opening the door to plaintext traffic to the internet.
+///
+/// Returns the URL rebuilt from its parsed parts, without a trailing slash.
 fn validate_base_url(raw: &str) -> Result<String, UniprotError> {
-    let trimmed = raw.trim().trim_end_matches('/');
+    let reject = |why| Err(UniprotError::InvalidBaseUrl(raw.to_string(), why));
+    let trimmed = raw.trim();
     if trimmed.is_empty() {
+        return reject("the URL is empty");
+    }
+    if trimmed.contains(['?', '#']) {
+        return reject("the URL must not have a query or a fragment");
+    }
+    let Ok(uri) = trimmed.parse::<ureq::http::Uri>() else {
+        return reject("not a valid URL");
+    };
+    let (Some(scheme), Some(authority)) = (uri.scheme_str(), uri.authority()) else {
+        return reject("the URL must start with https://");
+    };
+    if let Some((_, host)) = authority.as_str().rsplit_once('@') {
+        // The part before the @ may be a password, so it is not repeated.
         return Err(UniprotError::InvalidBaseUrl(
-            raw.to_string(),
-            "the URL is empty",
+            format!("{scheme}://…@{host}"),
+            "the URL must not contain a user name or password",
         ));
     }
-    if let Some(rest) = trimmed.strip_prefix("https://") {
-        if rest.is_empty() {
-            return Err(UniprotError::InvalidBaseUrl(raw.to_string(), "no host"));
-        }
-        return Ok(trimmed.to_string());
+    let host = authority.host();
+    if host.is_empty() {
+        return reject("no host");
     }
-    if let Some(rest) = trimmed.strip_prefix("http://") {
-        let hostname = rest
-            .split('/')
-            .next()
-            .unwrap_or("")
-            .split(':')
-            .next()
-            .unwrap_or("");
-        if matches!(hostname, "localhost" | "127.0.0.1" | "[::1]" | "::1") {
-            return Ok(trimmed.to_string());
-        }
-        return Err(UniprotError::InvalidBaseUrl(
-            raw.to_string(),
-            "plain http is allowed only for localhost",
-        ));
+    let loopback = host.eq_ignore_ascii_case("localhost") || matches!(host, "127.0.0.1" | "[::1]");
+    match scheme {
+        "https" => {}
+        "http" if loopback => {}
+        "http" => return reject("plain http is allowed only for localhost"),
+        _ => return reject("the URL must start with https://"),
     }
-    Err(UniprotError::InvalidBaseUrl(
-        raw.to_string(),
-        "the URL must start with https://",
+    Ok(format!(
+        "{scheme}://{authority}{}",
+        uri.path().trim_end_matches('/')
     ))
 }
 
@@ -519,5 +543,44 @@ mod tests {
         assert!(validate_base_url("http://127.0.0.1:8080").is_ok());
         assert!(validate_base_url("http://rest.uniprot.org").is_err());
         assert!(validate_base_url("").is_err());
+    }
+
+    #[test]
+    fn a_base_url_is_judged_by_its_real_host() {
+        for (typed, used) in [
+            ("http://[::1]:8080", "http://[::1]:8080"),
+            ("http://LOCALHOST:1/x/", "http://LOCALHOST:1/x"),
+            ("HTTP://127.0.0.1:8080", "http://127.0.0.1:8080"),
+            (" HTTPS://example.org/api/ ", "https://example.org/api"),
+        ] {
+            assert_eq!(validate_base_url(typed).ok().as_deref(), Some(used));
+        }
+        for bad in [
+            // The host is evil.com; what comes before the @ is a user name.
+            "http://localhost:80@evil.com",
+            "http://localhost@evil.com",
+            "https://user:secret@example.org",
+            "http://localhost.evil.com",
+            "http://[::2]:8080",
+            "http://127.0.0.1.evil.com",
+            "https://",
+            "https://:443",
+            "https:///path",
+            "https://example.org/api?key=1",
+            "https://example.org/api#part",
+            "example.org",
+            "http://localhost\\@evil.com",
+        ] {
+            assert!(validate_base_url(bad).is_err(), "`{bad}` must be refused");
+        }
+    }
+
+    #[test]
+    fn a_password_in_a_refused_url_is_not_repeated() {
+        let error = validate_base_url("https://user:secret@example.org")
+            .expect_err("refused")
+            .to_string();
+        assert!(!error.contains("secret"), "{error}");
+        assert!(error.contains("example.org"), "{error}");
     }
 }

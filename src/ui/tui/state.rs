@@ -10,7 +10,8 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::widgets::{ListState, TableState};
 
 use crate::analysis::{
-    ActivityGroup, Analysis, CensoredPolicy, Filters, GroupKey, analyse, exclusion_reason,
+    ActivityGroup, Analysis, CensoredPolicy, Filters, GroupKey, GroupRecord, analyse,
+    compare_optional, group_records,
 };
 use crate::app::{Loaded, ProteinInfo, variants_for_target};
 use crate::util::canonical_activity_type;
@@ -71,13 +72,6 @@ pub enum FilterItem {
     Organism(Option<String>),
 }
 
-/// A record in the details view, with its place in the median.
-pub struct DetailRow<'a> {
-    pub record: &'a ActivityRecord,
-    /// Why it is left out of the median; `None` when it is counted.
-    pub excluded: Option<&'static str>,
-}
-
 /// What the protein screen is waiting for, if anything.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProteinRequest {
@@ -113,10 +107,10 @@ pub struct Explorer {
     proteins: HashMap<String, ProteinInfo>,
     /// Which target the protein screen is showing.
     pub protein_target: Option<String>,
-    /// Set while a fetch is in flight; the runner clears it.
-    pub protein_loading: bool,
-    /// Why the last protein fetch failed.
-    pub protein_error: Option<String>,
+    /// Targets whose fetch has not come back yet.
+    proteins_loading: HashSet<String>,
+    /// Why a target's last fetch failed.
+    protein_errors: HashMap<String, String>,
     pub protein_scroll: usize,
     /// Whether the protein screen shows UniProt's whole description.
     pub whole_description: bool,
@@ -129,7 +123,7 @@ pub struct Explorer {
 
 impl Explorer {
     pub fn new(loaded: Loaded, filters: Filters) -> Self {
-        let analysis = analyse(&loaded.records, &filters);
+        let analysis = analyse(&loaded.records, &loaded.compound.chembl_id, &filters);
         let items = filter_items(&loaded.records, &filters);
         let mut explorer = Self {
             loaded,
@@ -151,8 +145,8 @@ impl Explorer {
             quit: false,
             proteins: HashMap::new(),
             protein_target: None,
-            protein_loading: false,
-            protein_error: None,
+            proteins_loading: HashSet::new(),
+            protein_errors: HashMap::new(),
             protein_scroll: 0,
             whole_description: false,
             protein_request: None,
@@ -169,6 +163,18 @@ impl Explorer {
         self.proteins.get(self.protein_target.as_deref()?)
     }
 
+    /// Whether the protein on show is still being fetched.
+    pub fn protein_is_loading(&self) -> bool {
+        let target = self.protein_target.as_deref();
+        target.is_some_and(|target| self.proteins_loading.contains(target))
+    }
+
+    /// Why the protein on show could not be fetched.
+    pub fn protein_error(&self) -> Option<&str> {
+        let error = self.protein_errors.get(self.protein_target.as_deref()?)?;
+        Some(error)
+    }
+
     /// A fetch the runner should perform, if one is pending.
     pub fn take_protein_request(&mut self) -> Option<ProteinRequest> {
         self.protein_request.take()
@@ -176,15 +182,16 @@ impl Explorer {
 
     /// Hand finished protein data to the explorer.
     pub fn put_protein(&mut self, target_chembl_id: &str, info: ProteinInfo) {
+        self.proteins_loading.remove(target_chembl_id);
+        self.protein_errors.remove(target_chembl_id);
         self.proteins.insert(target_chembl_id.to_string(), info);
-        self.protein_loading = false;
-        self.protein_error = None;
     }
 
     /// Report a failed fetch, which the protein screen then explains.
-    pub fn protein_failed(&mut self, message: impl Into<String>) {
-        self.protein_loading = false;
-        self.protein_error = Some(message.into());
+    pub fn protein_failed(&mut self, target_chembl_id: &str, message: impl Into<String>) {
+        self.proteins_loading.remove(target_chembl_id);
+        self.protein_errors
+            .insert(target_chembl_id.to_string(), message.into());
     }
 
     /// Open the protein screen for the selected row, fetching if needed.
@@ -197,12 +204,14 @@ impl Explorer {
         self.behind_protein = self.screen;
         self.screen = Screen::Protein;
         self.protein_scroll = 0;
-        self.protein_error = None;
         self.protein_target = Some(target_chembl_id.clone());
-        if self.proteins.contains_key(&target_chembl_id) {
+        // Already here, or already on its way.
+        if self.proteins.contains_key(&target_chembl_id)
+            || !self.proteins_loading.insert(target_chembl_id.clone())
+        {
             return;
         }
-        self.protein_loading = true;
+        self.protein_errors.remove(&target_chembl_id);
         self.protein_request = Some(ProteinRequest {
             variants: variants_for_target(&self.loaded.records, &target_chembl_id),
             target_chembl_id,
@@ -233,29 +242,10 @@ impl Explorer {
     }
 
     /// Records behind the selected row: those in the median first, by value.
-    pub fn detail_rows(&self) -> Vec<DetailRow<'_>> {
-        let Some(group) = self.selected_group() else {
-            return Vec::new();
-        };
-        let ids: HashSet<i64> = group.activity_ids.iter().copied().collect();
-        let mut rows: Vec<DetailRow<'_>> = self
-            .loaded
-            .records
-            .iter()
-            .filter(|record| ids.contains(&record.activity_id))
-            .map(|record| DetailRow {
-                record,
-                excluded: exclusion_reason(record, &self.filters),
-            })
-            .collect();
-        rows.sort_by(|a, b| {
-            a.excluded
-                .is_some()
-                .cmp(&b.excluded.is_some())
-                .then_with(|| compare_optional(a.record.value, b.record.value))
-                .then_with(|| a.record.activity_id.cmp(&b.record.activity_id))
-        });
-        rows
+    pub fn detail_rows(&self) -> Vec<GroupRecord<'_>> {
+        self.selected_group().map_or_else(Vec::new, |group| {
+            group_records(group, &self.loaded.records, &self.filters)
+        })
     }
 
     pub fn is_on(&self, item: &FilterItem) -> bool {
@@ -270,7 +260,7 @@ impl Explorer {
             }
             FilterItem::Censored(policy) => self.filters.censored == *policy,
             FilterItem::ValidityFlagged => self.filters.include_validity_flagged,
-            FilterItem::Duplicates => self.filters.exclude_potential_duplicates,
+            FilterItem::Duplicates => self.filters.include_potential_duplicates,
             FilterItem::Organism(name) => self.filters.organism == *name,
         }
     }
@@ -475,8 +465,8 @@ impl Explorer {
                 self.filters.include_validity_flagged = !self.filters.include_validity_flagged;
             }
             FilterItem::Duplicates => {
-                self.filters.exclude_potential_duplicates =
-                    !self.filters.exclude_potential_duplicates;
+                self.filters.include_potential_duplicates =
+                    !self.filters.include_potential_duplicates;
             }
             FilterItem::Organism(name) => self.filters.organism = name.clone(),
         }
@@ -486,7 +476,11 @@ impl Explorer {
     /// Recalculate everything from the records in memory.
     fn refilter(&mut self) {
         let selected = self.selected_group().map(|g| g.key.clone());
-        self.analysis = analyse(&self.loaded.records, &self.filters);
+        self.analysis = analyse(
+            &self.loaded.records,
+            &self.loaded.compound.chembl_id,
+            &self.filters,
+        );
         self.arrange(selected);
     }
 
@@ -581,16 +575,6 @@ fn type_rank(standard_type: &str) -> (usize, String) {
         .position(|t| *t == upper)
         .unwrap_or(4);
     (rank, upper)
-}
-
-/// Ascending, with missing values last.
-fn compare_optional(a: Option<f64>, b: Option<f64>) -> Ordering {
-    match (a, b) {
-        (Some(x), Some(y)) => x.total_cmp(&y),
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => Ordering::Equal,
-    }
 }
 
 /// Every switch the menu offers, counted over the records of the requested

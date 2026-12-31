@@ -16,10 +16,14 @@ const ABOUT: &str = "Explore compound–target bioactivity data from ChEMBL";
 const LONG_ABOUT: &str = "Explore compound-target bioactivity data from ChEMBL.
 
 Measurements are grouped by target, mutant form, assay type, measurement type
-(Ki, Kd, IC50, EC50) and unit, and are never pooled across them. Every summary is shown with
-its sample size and spread. Records that report a bound ('>' or '<') are
-flagged, never treated as exact values, and missing data is counted rather than
-filled in. Every filter in force is printed above the results.";
+(Ki, Kd, IC50, EC50) and unit, and are never pooled across them. Every summary
+is shown with its sample size and spread. Medians and quartiles of
+concentrations are calculated on a log scale, everything else on a linear one.
+
+Records that report a bound ('>' or '<') are flagged, never treated as exact
+values, and missing data is counted rather than filled in. Potential duplicates
+and records with a ChEMBL warning are counted but left out of the summaries.
+Every filter in force is printed above the results.";
 
 const AFTER_HELP: &str = "Data from ChEMBL (EMBL-EBI), CC BY-SA 3.0 Unported.
 See the README for the licence and the citations ChEMBL asks for.";
@@ -122,15 +126,16 @@ pub struct CompoundArgs {
     #[arg(long)]
     pub include_flagged: bool,
 
-    /// Drop records ChEMBL marks as potential duplicates.
+    /// Let records ChEMBL marks as potential duplicates into the summaries.
     #[arg(long)]
-    pub exclude_duplicates: bool,
+    pub include_duplicates: bool,
 
     /// Maximum number of groups to print.
     #[arg(long, value_name = "N", default_value_t = 25)]
     pub limit: usize,
 
-    /// Also list the activity IDs and censored values behind each group.
+    /// Also list the measurements behind each group: value, year, assay, tested
+    /// form, and why any was left out. With --json, every record is included.
     #[arg(long)]
     pub show_records: bool,
 
@@ -173,7 +178,8 @@ pub struct SourceArgs {
     #[arg(long, value_name = "N", default_value_t = 3)]
     pub max_retries: u32,
 
-    /// ChEMBL API base URL (https, or http on localhost for testing).
+    /// ChEMBL API base URL (https, or http on localhost for testing). Any
+    /// other than ChEMBL's own keeps its records in a separate cache file.
     #[arg(long, value_name = "URL", default_value = DEFAULT_BASE_URL)]
     pub api_base: String,
 }
@@ -262,12 +268,14 @@ impl CompoundArgs {
                 .filter(|o| !o.is_empty()),
             censored: self.censored.into(),
             include_validity_flagged: self.include_flagged,
-            exclude_potential_duplicates: self.exclude_duplicates,
+            include_potential_duplicates: self.include_duplicates,
         })
     }
 
-    pub fn to_render_options(&self) -> RenderOptions {
+    /// `width` is the terminal's, or `None` when printing to a file or pipe.
+    pub fn to_render_options(&self, width: Option<usize>) -> RenderOptions {
         RenderOptions {
+            width,
             limit: self.limit,
             show_records: self.show_records,
             ..RenderOptions::default()
@@ -309,6 +317,7 @@ mod tests {
         assert_eq!(options.filters.censored, CensoredPolicy::Flag);
         assert!(options.filters.assay_types.is_empty());
         assert!(!options.filters.include_validity_flagged);
+        assert!(!options.filters.include_potential_duplicates);
         assert_eq!(options.max_age.as_secs(), 7 * 86_400);
     }
 
@@ -326,7 +335,7 @@ mod tests {
             "--censored",
             "drop",
             "--include-flagged",
-            "--exclude-duplicates",
+            "--include-duplicates",
             "--max-age",
             "12h",
         ])
@@ -340,7 +349,7 @@ mod tests {
         assert_eq!(options.filters.organism.as_deref(), Some("Homo sapiens"));
         assert_eq!(options.filters.censored, CensoredPolicy::Drop);
         assert!(options.filters.include_validity_flagged);
-        assert!(options.filters.exclude_potential_duplicates);
+        assert!(options.filters.include_potential_duplicates);
         assert_eq!(options.max_age.as_secs(), 12 * 3_600);
     }
 

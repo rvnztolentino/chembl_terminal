@@ -92,7 +92,12 @@ pub enum Unplaced {
     /// Parsed, but the sequence holds a different residue there.
     Mismatch {
         substitution: Substitution,
-        found: Option<char>,
+        found: char,
+    },
+    /// Parsed, but the sequence is only `length` residues long.
+    PastEnd {
+        substitution: Substitution,
+        length: usize,
     },
 }
 
@@ -107,7 +112,7 @@ impl Unplaced {
             }
             Self::Mismatch {
                 substitution,
-                found: Some(found),
+                found,
             } => format!(
                 "{}: this sequence has {} at {}, not {}, so it is not marked (the paper may number another isoform)",
                 substitution.label,
@@ -115,12 +120,12 @@ impl Unplaced {
                 substitution.position,
                 amino_acid_name(substitution.from)
             ),
-            Self::Mismatch {
+            Self::PastEnd {
                 substitution,
-                found: None,
+                length,
             } => format!(
                 "{}: position {} is past the end of this {} residue sequence, so it is not marked",
-                substitution.label, substitution.position, substitution.position
+                substitution.label, substitution.position, length
             ),
         }
     }
@@ -182,10 +187,15 @@ pub fn place(variants: &[String], sequence: &str) -> Mutations {
                     }
                 }
                 Some(substitution) => {
-                    let found = substitution.residue_in(sequence);
-                    let entry = Unplaced::Mismatch {
-                        substitution,
-                        found,
+                    let entry = match substitution.residue_in(sequence) {
+                        Some(found) => Unplaced::Mismatch {
+                            substitution,
+                            found,
+                        },
+                        None => Unplaced::PastEnd {
+                            substitution,
+                            length: sequence.chars().count(),
+                        },
                     };
                     if !unplaced.contains(&entry) {
                         unplaced.push(entry);
@@ -415,7 +425,7 @@ mod tests {
             wrong.unplaced,
             vec![Unplaced::Mismatch {
                 substitution: Substitution::parse("M2V").expect("parses"),
-                found: Some('L'),
+                found: 'L',
             }]
         );
         assert!(
@@ -433,12 +443,17 @@ mod tests {
         assert!(placed.placed.is_empty());
         assert_eq!(
             placed.unplaced,
-            vec![Unplaced::Mismatch {
+            vec![Unplaced::PastEnd {
                 substitution: Substitution::parse("T315I").expect("parses"),
-                found: None,
+                length: ABL1_START.len(),
             }]
         );
-        assert!(placed.unplaced[0].describe().contains("past the end"));
+        let message = placed.unplaced[0].describe();
+        let length = format!("this {} residue sequence", ABL1_START.len());
+        assert!(
+            message.contains("position 315 is past the end") && message.contains(&length),
+            "{message}"
+        );
     }
 
     #[test]

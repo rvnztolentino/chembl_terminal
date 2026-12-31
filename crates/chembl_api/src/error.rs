@@ -2,8 +2,13 @@ use std::time::Duration;
 
 use thiserror::Error;
 
+/// The underlying error, for display and logging. Which type it is can change
+/// between releases.
+type Cause = Box<dyn std::error::Error + Send + Sync>;
+
 /// Everything that can go wrong while talking to the ChEMBL web services.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum ApiError {
     #[error("`{0}` is not a usable ChEMBL identifier (expected e.g. CHEMBL941)")]
     InvalidChemblId(String),
@@ -18,7 +23,7 @@ pub enum ApiError {
     Transport {
         url: String,
         #[source]
-        source: Box<ureq::Error>,
+        source: Cause,
     },
 
     #[error("ChEMBL returned HTTP {status} for {url}")]
@@ -28,7 +33,9 @@ pub enum ApiError {
     RetriesExhausted {
         status: u16,
         url: String,
+        /// Requests made for this URL.
         attempts: u32,
+        /// Time spent waiting between them, `Retry-After` included.
         waited: Duration,
     },
 
@@ -36,14 +43,14 @@ pub enum ApiError {
     BodyRead {
         url: String,
         #[source]
-        source: Box<ureq::Error>,
+        source: Cause,
     },
 
     #[error("response from {url} was not the JSON this program expects: {source}")]
     Decode {
         url: String,
         #[source]
-        source: serde_json::Error,
+        source: Cause,
     },
 }
 

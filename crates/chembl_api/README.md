@@ -43,15 +43,16 @@ and `target_detail`, which returns a target's UniProt accessions.
 - Some values are bounds (`>` or `<`). Check `has_exact_value()` before doing
   arithmetic.
 - Never pool Ki, Kd, IC50 and EC50, or different units, assay types or mutants.
-- ChEMBL matches measurement types case-sensitively. Ki, Kd, IC50, EC50 and
-  Potency are corrected for you; any other type is sent as typed.
-- Given a parent compound, `activities` includes its salts and other forms.
-  `molecule_chembl_id` is the form that was tested.
-- `assay_variant_mutation` names the mutant used, such as `T315I`;
-  `assay_variant_accession` is the protein it is numbered against.
+- Measurement types are case-sensitive. Only Ki, Kd, IC50, EC50 and Potency are
+  corrected for you.
+- `activities` includes a parent compound's salts. `molecule_chembl_id` is the
+  form that was tested.
+- `assay_variant_mutation` names the mutant used, such as `T315I`.
 - `fetched.truncated` is true when `max_records` cut the results short.
-- Requests run one at a time, at least 350 ms apart, and retry on 429 and 5xx.
-  Large compounds can take over a minute.
+- Requests run one at a time and are retried when ChEMBL is busy. Large
+  compounds can take over a minute.
+- Text is returned as ChEMBL sends it. Remove control characters before printing.
+- Match the enums with a `_` arm, since they may gain variants.
 
 ## Licence and citation
 

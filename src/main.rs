@@ -8,13 +8,13 @@ use std::process::ExitCode;
 
 use clap::{CommandFactory, Parser};
 
-use chembl_api::{ChemblClient, ClientConfig};
+use chembl_api::{ChemblClient, ClientConfig, DEFAULT_BASE_URL};
 use chembl_terminal::analysis::Filters;
 use chembl_terminal::app::{AppError, ProteinFetcher, load_compound, run_compound};
 use chembl_terminal::cache::{Cache, CacheError, default_cache_path};
 use chembl_terminal::ui::{json, text, tui};
 use chembl_terminal::uniprot::{UniprotClient, UniprotConfig};
-use chembl_terminal::util::{format_age, format_utc, now_unix};
+use chembl_terminal::util::{format_age, format_utc, now_unix, printable};
 use chembl_terminal::{
     ATTRIBUTION_NOTE, CITATION_DATABASE, CITATION_PRIMARY, CITATION_WEB_SERVICES, LICENSE_NAME,
     LICENSE_URL, user_agent,
@@ -47,7 +47,7 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::from(exit::OK),
         Err(failure) => {
-            eprintln!("chembl: {}", failure.message);
+            eprintln!("chembl: {}", printable(&failure.message));
             for hint in &failure.hints {
                 eprintln!("        {hint}");
             }
@@ -102,7 +102,7 @@ fn run_query(cli: &Cli) -> Result<(), Failure> {
     let show_progress = !quiet && std::io::stderr().is_terminal();
     let progress = |message: &str| {
         if show_progress {
-            eprintln!("… {message}");
+            eprintln!("… {}", printable(message));
         }
     };
 
@@ -110,9 +110,17 @@ fn run_query(cli: &Cli) -> Result<(), Failure> {
         .map_err(app_failure)?;
 
     let rendered = if cli.compound.json {
-        json::render(&report).map_err(|error| Failure::new(error.to_string(), exit::FAILED))?
+        json::render(&report, cli.compound.show_records)
+            .map_err(|error| Failure::new(error.to_string(), exit::FAILED))?
     } else {
-        text::render(&report, &cli.compound.to_render_options())
+        let width = std::io::stdout()
+            .is_terminal()
+            .then(|| ratatui::crossterm::terminal::size().ok())
+            .flatten()
+            .map(|(columns, _)| usize::from(columns))
+            // Some terminals report 0 for a size they do not know.
+            .filter(|&columns| columns > 0);
+        text::render(&report, &cli.compound.to_render_options(width))
     };
 
     let stdout = std::io::stdout();
@@ -171,30 +179,25 @@ fn run_tui(query: &str, source: &SourceArgs) -> Result<(), Failure> {
 
 /// The client, unless the run is offline, and the cache, unless turned off.
 fn open_sources(source: &SourceArgs) -> Result<(Option<ChemblClient>, Option<Cache>), Failure> {
+    // Built even when offline: it checks the address and sends nothing, and
+    // the address decides which cache file is used.
+    let client = ChemblClient::new(ClientConfig {
+        base_url: source.api_base.clone(),
+        max_retries: source.max_retries,
+        ..ClientConfig::new(user_agent())
+    })
+    .map_err(|error| Failure::new(error.to_string(), exit::USAGE))?;
+
     let cache = if source.no_cache {
         None
     } else {
-        let path: PathBuf = match source.cache_path.clone() {
+        let path = match source.cache_path.clone() {
             Some(path) => path,
-            None => default_cache_path()?,
+            None => default_cache_path(client.base_url())?,
         };
         Some(Cache::open(&path)?)
     };
-
-    let client = if source.offline {
-        None
-    } else {
-        let config = ClientConfig {
-            base_url: source.api_base.clone(),
-            max_retries: source.max_retries,
-            ..ClientConfig::new(user_agent())
-        };
-        Some(
-            ChemblClient::new(config)
-                .map_err(|error| Failure::new(error.to_string(), exit::USAGE))?,
-        )
-    };
-    Ok((client, cache))
+    Ok(((!source.offline).then_some(client), cache))
 }
 
 fn app_failure(error: AppError) -> Failure {
@@ -220,7 +223,7 @@ fn app_failure(error: AppError) -> Failure {
 fn run_cache_command(action: &CacheAction, cache_path: Option<PathBuf>) -> Result<(), Failure> {
     let path = match cache_path {
         Some(path) => path,
-        None => default_cache_path()?,
+        None => default_cache_path(DEFAULT_BASE_URL)?,
     };
     let cache = Cache::open(&path)?;
 
@@ -256,8 +259,8 @@ fn run_cache_command(action: &CacheAction, cache_path: Option<PathBuf>) -> Resul
                 for (molecule, type_set, stamp) in fetches {
                     println!(
                         "{:<14}  {:<22}  {:>8}  {:>8}  {:<10}  {} ({})",
-                        molecule,
-                        type_set,
+                        printable(&molecule),
+                        printable(&type_set),
                         stamp.stored_records,
                         stamp
                             .total_count
@@ -303,15 +306,17 @@ fn run_status(api_base: &str) -> Result<(), Failure> {
     println!("Endpoint   {}", client.base_url());
     println!(
         "Status     {}",
-        status.status.as_deref().unwrap_or("not reported")
+        printable(status.status.as_deref().unwrap_or("not reported"))
     );
     println!(
         "Release    {} ({})",
-        status.db_version.as_deref().unwrap_or("not reported"),
-        status
-            .release_date
-            .as_deref()
-            .unwrap_or("date not reported")
+        printable(status.db_version.as_deref().unwrap_or("not reported")),
+        printable(
+            status
+                .release_date
+                .as_deref()
+                .unwrap_or("date not reported")
+        )
     );
     println!();
     println!("Licence    {LICENSE_NAME} <{LICENSE_URL}>");

@@ -9,12 +9,12 @@ use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table};
 
-use super::state::{DetailRow, Explorer, FilterItem, Screen};
-use crate::analysis::{ActivityGroup, CensoredPolicy};
+use super::state::{Explorer, FilterItem, Screen};
+use crate::analysis::{ActivityGroup, CensoredPolicy, GroupRecord, POTENTIAL_DUPLICATE, Scale};
 use crate::app::TargetProteinInfo;
 use crate::protein::{Substitution, short_description, split_variant};
-use crate::ui::target_label;
 use crate::ui::text::flags;
+use crate::ui::{exact_value, target_label};
 use crate::uniprot;
 use crate::util::{canonical_activity_type, format_age, format_value, now_unix, truncate};
 use crate::{
@@ -100,7 +100,7 @@ fn draw_results(frame: &mut Frame, area: Rect, explorer: &mut Explorer) {
             .into_iter()
             .map(|line| Line::from(line).dim()),
     );
-    let footer = if explorer.screen == Screen::Search {
+    let mut footer = if explorer.screen == Screen::Search {
         vec![Line::from(vec![
             "Search target, mutant or ID: ".into(),
             explorer.search.clone().bold(),
@@ -123,6 +123,12 @@ fn draw_results(frame: &mut Frame, area: Rect, explorer: &mut Explorer) {
             width,
         )
     };
+    // The filter menu shows its own messages.
+    if explorer.screen == Screen::Results
+        && let Some(message) = explorer.message
+    {
+        footer.insert(0, Line::from(message).style(WARNING));
+    }
 
     // Warnings get what the table and the row below it can spare, and always
     // at least one line.
@@ -204,10 +210,10 @@ fn filter_parts(explorer: &Explorer) -> Vec<String> {
         ),
         format!(
             "Duplicates: {}",
-            if filters.exclude_potential_duplicates {
-                "dropped"
+            if filters.include_potential_duplicates {
+                "in medians"
             } else {
-                "counted"
+                "not in medians"
             }
         ),
     ];
@@ -239,7 +245,8 @@ fn count_parts(explorer: &Explorer) -> Vec<String> {
         (total(|g| g.n_missing_value), "without a value"),
         (total(|g| g.n_unknown_relation), "without a usable relation"),
         (total(|g| g.n_validity_flagged), "with a ChEMBL warning"),
-        (total(|g| g.n_potential_duplicate), "possible duplicates"),
+        (total(|g| g.n_potential_duplicate), "potential duplicates"),
+        (total(|g| g.n_other_form), "on another form"),
     ] {
         if n > 0 {
             parts.push(format!("{n} {label}"));
@@ -456,12 +463,22 @@ fn summary_sentence(group: &ActivityGroup) -> String {
             "{kind} {} {unit} · a single value, so there is no spread",
             format_value(s.median)
         ),
-        None => format!("{kind} in {unit} · no exact values, so there is no median"),
+        None => format!(
+            "{kind} in {unit} · no median: {}",
+            group
+                .no_summary_because
+                .map_or("no reason recorded", |why| why.describe())
+        ),
     }
 }
 
 fn caveats(group: &ActivityGroup) -> String {
     let mut parts = vec![format!("{} records", group.n_records)];
+    match &group.summary {
+        Some(s) if s.has_spread() && s.scale == Scale::Log => parts.push("log scale".to_string()),
+        Some(s) if s.has_spread() => parts.push("linear scale".to_string()),
+        _ => {}
+    }
     parts.extend(group.missing_note());
     if group.key.is_unspecified_mutant() {
         parts.push("ChEMBL does not say which mutant, so these may differ".to_string());
@@ -531,7 +548,7 @@ fn draw_details(frame: &mut Frame, area: Rect, explorer: &mut Explorer) {
     let inner = block.inner(table_area);
     let page = usize::from(inner.height.saturating_sub(1)).max(1);
 
-    let values: Vec<String> = rows.iter().map(value_text).collect();
+    let values: Vec<String> = rows.iter().map(|row| exact_value(row.record)).collect();
     let value_title = format!("VALUE ({unit})");
     let value_width = values
         .iter()
@@ -600,38 +617,21 @@ fn draw_details(frame: &mut Frame, area: Rect, explorer: &mut Explorer) {
     explorer.page = page;
 }
 
-/// A single measurement as ChEMBL reports it, without rounding.
-fn value_text(row: &DetailRow<'_>) -> String {
-    let record = row.record;
-    match record.value {
-        None => "no value".to_string(),
-        Some(value) => {
-            let size = value.abs();
-            let number = if size != 0.0 && !(1e-4..1e12).contains(&size) {
-                format!("{value:e}")
-            } else {
-                value.to_string()
-            };
-            format!("{} {number}", record.relation.symbol())
-        }
-    }
-}
-
 /// Short notes for the table row.
-fn row_flags(row: &DetailRow<'_>) -> String {
+fn row_flags(row: &GroupRecord<'_>) -> String {
     let record = row.record;
     let mut parts: Vec<String> = row.excluded.iter().map(|r| r.to_string()).collect();
     if row.excluded.is_none() && record.data_validity_comment.is_some() {
         parts.push("ChEMBL data-validity warning".to_string());
     }
-    if record.potential_duplicate {
-        parts.push("possible duplicate".to_string());
+    if record.potential_duplicate && row.excluded != Some(POTENTIAL_DUPLICATE) {
+        parts.push(POTENTIAL_DUPLICATE.to_string());
     }
     parts.join(" · ")
 }
 
 /// Everything ChEMBL says about the selected record.
-fn record_note(row: &DetailRow<'_>) -> String {
+fn record_note(row: &GroupRecord<'_>) -> String {
     let record = row.record;
     let mut parts = vec![match row.excluded {
         None => "Counted in the median".to_string(),
@@ -644,8 +644,8 @@ fn record_note(row: &DetailRow<'_>) -> String {
     if let Some(comment) = &record.data_validity_comment {
         parts.push(format!("ChEMBL warning: {comment}"));
     }
-    if record.potential_duplicate {
-        parts.push("ChEMBL marks it a possible duplicate".to_string());
+    if record.potential_duplicate && row.excluded != Some(POTENTIAL_DUPLICATE) {
+        parts.push("ChEMBL marks it a potential duplicate".to_string());
     }
     if let Some(text) = &record.text_value {
         parts.push(format!("text value: {text}"));
@@ -694,12 +694,12 @@ fn protein_lines(explorer: &Explorer, width: usize) -> Vec<Line<'static>> {
         .clone()
         .unwrap_or_else(|| "this target".to_string());
 
-    if explorer.protein_loading {
+    if explorer.protein_is_loading() {
         return wrapped(&format!(
             "Looking up the protein for {target} in ChEMBL, then its sequence in UniProt…"
         ));
     }
-    if let Some(error) = &explorer.protein_error {
+    if let Some(error) = explorer.protein_error() {
         let mut lines = vec![Line::from(format!("The protein for {target} is not shown.")).bold()];
         lines.extend(wrapped(error).into_iter().map(|line| line.style(WARNING)));
         return lines;
@@ -730,12 +730,19 @@ fn protein_lines(explorer: &Explorer, width: usize) -> Vec<Line<'static>> {
         ))
         .dim(),
     );
+    for warning in &info.warnings {
+        lines.extend(
+            wrapped(&format!("! {warning}"))
+                .into_iter()
+                .map(|line| line.style(WARNING)),
+        );
+    }
 
     if info.proteins.is_empty() {
         lines.push(Line::from(""));
         lines.extend(
             wrapped(&format!(
-                "ChEMBL records no protein for this target, so there is no sequence to show.                  Target type: {}.",
+                "ChEMBL records no protein for this target, so there is no sequence to show. Target type: {}.",
                 info.target_type.as_deref().unwrap_or("not reported")
             ))
             .into_iter()
@@ -758,7 +765,7 @@ fn protein_lines(explorer: &Explorer, width: usize) -> Vec<Line<'static>> {
         lines.push(Line::from(""));
         lines.extend(
             wrapped(&format!(
-                "UniProt returned no entry for {accession}, which ChEMBL names for this target,                  so its sequence is not shown."
+                "UniProt returned no entry for {accession}, which ChEMBL names for this target, so its sequence is not shown."
             ))
             .into_iter()
             .map(|line| line.style(WARNING)),
@@ -768,7 +775,7 @@ fn protein_lines(explorer: &Explorer, width: usize) -> Vec<Line<'static>> {
         lines.push(Line::from(""));
         lines.extend(
             wrapped(&format!(
-                "Not placed on any sequence above, because ChEMBL does not say which protein                  was mutated: {}.",
+                "Not placed on any sequence above, because ChEMBL does not say which protein was mutated: {}.",
                 info.unattributed.join(", ")
             ))
             .into_iter()
@@ -1072,7 +1079,7 @@ fn describe(item: &FilterItem) -> (&'static str, String, bool) {
         ),
         FilterItem::Duplicates => (
             "Questionable records",
-            "drop possible duplicates".to_string(),
+            "count potential duplicates in medians".to_string(),
             false,
         ),
         FilterItem::Organism(name) => (
@@ -1108,6 +1115,9 @@ const HELP: &[&str] = &[
     "No brackets means no mutant is recorded, which does not prove the normal form was used.",
     "MEDIAN summarises N separate exact values. It is not itself a measurement.",
     "IQR is the middle half of those values, and RANGE is the lowest to the highest.",
+    "MEDIAN and IQR are calculated on a log scale for concentrations (Ki, Kd, IC50, EC50,",
+    "Potency and similar), where halfway between 1 and 10000 is 100. Rows with a zero or",
+    "negative value, and all other types, use a linear scale.",
     "Assay types: B binding, F functional, A ADMET, T toxicity, P physicochemical, U unassigned.",
     "",
     "# The protein screen",
@@ -1123,9 +1133,10 @@ const HELP: &[&str] = &[
     "# Flags",
     ">n   records giving only a bound, such as > 10000 (never averaged)",
     "∅n   records without a value (counted, never estimated)",
-    "?n   records without a usable relation (left out of the median)",
+    "?n   records whose relation is missing or approximate, ~ (left out of the median)",
     "!n   records with a ChEMBL data-validity warning (left out unless you include them)",
-    "×n   possible duplicates (counted unless you drop them)",
+    "×n   potential duplicates (left out unless you include them)",
+    "&n   records measured on another form of the compound, such as a salt",
 ];
 
 fn draw_help(frame: &mut Frame, area: Rect, explorer: &mut Explorer) {

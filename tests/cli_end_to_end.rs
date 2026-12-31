@@ -138,7 +138,7 @@ fn json_output_is_machine_readable_and_self_describing() {
     let value: serde_json::Value =
         serde_json::from_str(&stdout(&output)).expect("stdout is valid JSON");
 
-    assert_eq!(value["schema_version"], 3);
+    assert_eq!(value["schema_version"], 4);
     assert_eq!(value["compound"]["chembl_id"], "CHEMBL941");
     assert_eq!(value["compound"]["pref_name"], "IMATINIB");
     assert_eq!(value["provenance"]["chembl_release"], "ChEMBL_37");
@@ -161,6 +161,14 @@ fn json_output_is_machine_readable_and_self_describing() {
             .contains("never summarised"),
         "the JSON must say how to read its summaries"
     );
+    let citation = |name: &str| value["attribution"][name].as_str().unwrap_or_default();
+    assert!(citation("citation_primary").contains("doi:10.1093/nar/gky1075"));
+    let semantics = value["summary_semantics"].as_str().unwrap_or_default();
+    assert!(semantics.contains("log scale") && semantics.contains("duplicate"));
+    assert!(
+        value.get("records").is_none(),
+        "single records are only there with --show-records"
+    );
     assert_eq!(value["fetch"]["retrieved"], fixture_activity_count());
 
     let groups = value["analysis"]["groups"]
@@ -177,7 +185,11 @@ fn json_output_is_machine_readable_and_self_describing() {
             assert!(summary.contains_key("n"));
             assert!(summary.contains_key("q1") && summary.contains_key("q3"));
             assert!(summary.contains_key("min") && summary.contains_key("max"));
+            assert!(summary["scale"] == "log" || summary["scale"] == "linear");
+        } else {
+            assert!(group["no_summary_because"].is_string(), "{group}");
         }
+        assert!(group["n_other_form"].is_number());
         assert!(group["n_censored"].is_number());
         assert!(group["n_missing_value"].is_number());
     }
@@ -189,6 +201,47 @@ fn json_output_is_machine_readable_and_self_describing() {
         filters["activity_types"],
         serde_json::json!(["Ki", "Kd", "IC50", "EC50"])
     );
+}
+
+#[test]
+fn json_with_show_records_holds_every_record_behind_the_rows() {
+    let server = TestServer::start_with_fixtures();
+    let dir = tempfile::tempdir().expect("temp dir");
+    let output = run(&[
+        "CHEMBL941",
+        "--json",
+        "--show-records",
+        "--limit",
+        "1",
+        "--api-base",
+        &server.base_url(),
+        "--cache-path",
+        &cache_arg(dir.path()),
+    ]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let value: serde_json::Value =
+        serde_json::from_str(&stdout(&output)).expect("stdout is valid JSON");
+    let records = value["records"].as_array().expect("records");
+    assert_eq!(records.len(), fixture_activity_count());
+
+    // What is said about each record agrees with the numbers above it.
+    let counted = records
+        .iter()
+        .filter(|r| r["left_out_because"].is_null())
+        .count() as u64;
+    let summarised: u64 = value["analysis"]["groups"]
+        .as_array()
+        .expect("groups")
+        .iter()
+        .filter_map(|g| g["summary"]["n"].as_u64())
+        .sum();
+    assert_eq!(counted, summarised);
+    let duplicate = records
+        .iter()
+        .find(|r| r["potential_duplicate"] == true && r["relation"] == "exact")
+        .expect("the fixture has one");
+    assert_eq!(duplicate["left_out_because"], "potential duplicate");
+    assert!(duplicate["activity_id"].is_number() && duplicate["value"].is_number());
 }
 
 #[test]
@@ -364,5 +417,59 @@ fn the_interactive_explorer_refuses_to_run_without_a_terminal() {
         stderr(&output).contains("needs an interactive terminal"),
         "{}",
         stderr(&output)
+    );
+}
+
+#[test]
+fn another_api_base_never_shares_the_normal_cache() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let folder = dir.path().join("chembl-terminal");
+    let run_against = |server: &TestServer| {
+        let output = Command::new(env!("CARGO_BIN_EXE_chembl"))
+            .args(["imatinib", "--quiet", "--api-base", &server.base_url()])
+            .env_remove("CHEMBL_TERMINAL_CACHE")
+            .env("XDG_CACHE_HOME", dir.path())
+            .env("HOME", dir.path())
+            .output()
+            .expect("the chembl binary runs");
+        assert!(output.status.success(), "{}", stderr(&output));
+    };
+    let files = || -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(&folder)
+            .expect("cache folder")
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .filter(|name| name.ends_with(".sqlite3"))
+            .collect();
+        names.sort();
+        names
+    };
+
+    let first = TestServer::start_with_fixtures();
+    run_against(&first);
+    let one = files();
+    assert_eq!(one.len(), 1, "{one:?}");
+    assert_ne!(one[0], "chembl.sqlite3", "that one is for ChEMBL itself");
+
+    let requests = first.request_count();
+    run_against(&first);
+    assert_eq!(first.request_count(), requests, "its own cache is reused");
+
+    run_against(&TestServer::start_with_fixtures());
+    assert_eq!(files().len(), 2, "and every other base has its own");
+}
+
+#[test]
+fn status_never_prints_control_characters_from_the_server() {
+    let server = TestServer::start(|_, _| {
+        Reply::json(
+            r#"{"chembl_db_version":"X\u001b[2J","chembl_release_date":"\u009b2J","status":"UP\u0007"}"#,
+        )
+    });
+    let output = run(&["status", "--api-base", &server.base_url()]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(
+        !text.contains(|c: char| c.is_control() && c != '\n'),
+        "{text:?}"
     );
 }

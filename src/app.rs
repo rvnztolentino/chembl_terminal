@@ -8,7 +8,7 @@ use serde::Serialize;
 use thiserror::Error;
 
 use crate::analysis::{Analysis, Filters, analyse};
-use crate::cache::{Cache, CacheError, FetchStamp};
+use crate::cache::{Cache, CacheError, CachedCompound, CachedFetch, type_set_key};
 use crate::protein::{Mutations, place};
 use crate::uniprot::{ProteinEntry, UniprotClient, UniprotError};
 use crate::util::now_unix;
@@ -113,6 +113,10 @@ pub struct Report {
     /// records cover all of its forms.
     pub activity_molecule_chembl_id: String,
     pub analysis: Analysis,
+    /// Every record read, before filtering. The renderers decide how many of
+    /// these to show.
+    #[serde(skip)]
+    pub records: Vec<ActivityRecord>,
     pub fetch: FetchInfo,
     pub provenance: Provenance,
     /// Things the user must know about these numbers.
@@ -143,7 +147,8 @@ impl Loaded {
     /// Filter and summarise the records into a finished report.
     pub fn into_report(self, filters: &Filters) -> Report {
         Report {
-            analysis: analyse(&self.records, filters),
+            analysis: analyse(&self.records, &self.compound.chembl_id, filters),
+            records: self.records,
             query: self.query,
             compound: self.compound,
             other_matches: self.other_matches,
@@ -184,6 +189,8 @@ pub struct ProteinInfo {
     pub source: DataSource,
     /// When the protein data was fetched (Unix seconds).
     pub fetched_at: i64,
+    /// Things that went wrong without spoiling the answer.
+    pub warnings: Vec<String>,
 }
 
 impl ProteinInfo {
@@ -238,7 +245,8 @@ impl ProteinFetcher {
         variants: &[(String, Option<String>)],
     ) -> Result<ProteinInfo, AppError> {
         let id = normalise_chembl_id(target_chembl_id)?;
-        let (detail, detail_cached) = self.target_detail(&id)?;
+        let mut warnings: Vec<String> = Vec::new();
+        let (detail, detail_cached) = self.target_detail(&id, &mut warnings)?;
 
         // Everything from the cache is reported as cached, with the age of
         // its oldest piece; one fresh request makes the answer a live one.
@@ -247,7 +255,7 @@ impl ProteinFetcher {
         let mut entries: Vec<ProteinEntry> = Vec::new();
         let mut unknown_accessions: Vec<String> = Vec::new();
         for protein in &detail.proteins {
-            match self.protein_entry(&protein.accession)? {
+            match self.protein_entry(&protein.accession, &mut warnings)? {
                 Some((entry, entry_cached)) => {
                     all_cached &= entry_cached.is_some();
                     if let Some(when) = entry_cached {
@@ -331,12 +339,17 @@ impl ProteinFetcher {
             unattributed,
             source,
             fetched_at,
+            warnings,
         })
     }
 
     /// The target and its accessions; `Some(when)` means it came from the
     /// cache, fetched then.
-    fn target_detail(&mut self, id: &str) -> Result<(TargetDetail, Option<i64>), AppError> {
+    fn target_detail(
+        &mut self,
+        id: &str,
+        warnings: &mut Vec<String>,
+    ) -> Result<(TargetDetail, Option<i64>), AppError> {
         if let Some(cache) = self.cache.as_ref()
             && let Some((detail, fetched_at)) = cache.get_target_detail(id)?
             && (self.client.is_none() || now_unix() - fetched_at <= self.max_age.as_secs() as i64)
@@ -350,7 +363,7 @@ impl ProteinFetcher {
             .target_detail(id)?
             .ok_or_else(|| AppError::TargetNotFound(id.to_string()))?;
         if let Some(cache) = self.cache.as_mut() {
-            cache.put_target_detail(&detail)?;
+            warn_if_unsaved(cache.put_target_detail(&detail), id, warnings);
         }
         Ok((detail, None))
     }
@@ -360,6 +373,7 @@ impl ProteinFetcher {
     fn protein_entry(
         &mut self,
         accession: &str,
+        warnings: &mut Vec<String>,
     ) -> Result<Option<(ProteinEntry, Option<i64>)>, AppError> {
         if let Some(cache) = self.cache.as_ref()
             && let Some((entry, fetched_at)) = cache.get_protein(accession)?
@@ -378,9 +392,19 @@ impl ProteinFetcher {
             return Ok(None);
         };
         if let Some(cache) = self.cache.as_ref() {
-            cache.put_protein(&entry)?;
+            warn_if_unsaved(cache.put_protein(&entry), accession, warnings);
         }
         Ok(Some((entry, None)))
+    }
+}
+
+/// A cache that cannot be written to is a reason to warn, not to throw away
+/// what was just downloaded.
+fn warn_if_unsaved(outcome: Result<(), CacheError>, what: &str, warnings: &mut Vec<String>) {
+    if let Err(error) = outcome {
+        warnings.push(format!(
+            "{what} could not be saved to the cache ({error}); the next run will fetch it again."
+        ));
     }
 }
 
@@ -503,49 +527,32 @@ pub fn load_compound(
     }
 
     // ------------------------------------------------------------- activities
-    let covering = match cache.as_deref() {
-        Some(cache) => cache.covering_stamp(&activity_molecule_id, &activity_query)?,
+    let stamp = match cache.as_deref() {
+        Some(cache) => cache
+            .covering_stamp(&activity_molecule_id, &activity_query)?
+            .map(|(_, stamp)| stamp),
         None => None,
     };
-    let wider_fetch = covering
-        .as_ref()
-        .filter(|(type_set, _)| *type_set != activity_query.type_set_key())
-        .map(|(type_set, _)| format!(
-            "Cached records come from a wider fetch ({type_set}); the measurement types not asked for are filtered out below and counted."
-        ));
-    let stamp = covering.map(|(_, stamp)| stamp);
 
     let use_cache = !options.refresh
         && stamp.as_ref().is_some_and(|s| {
             options.offline || (s.is_fresh(options.max_age) && s.holds_enough(options.max_records))
         });
 
-    let (records, fetch, provenance_source, fetched_at, release) = if use_cache {
-        let stamp = stamp.clone().unwrap_or_else(|| FetchStamp {
-            fetched_at: now_unix(),
-            chembl_release: None,
-            total_count: None,
-            stored_records: 0,
-            complete: true,
-        });
-        let cache_ref = cache.as_deref().ok_or(AppError::OfflineNoActivities {
-            chembl_id: activity_molecule_id.clone(),
-        })?;
-        let records = cache_ref.get_activities(&activity_molecule_id)?;
-        progress(&format!("{} record(s) from cache", records.len()));
-        let fetch = FetchInfo {
-            total_count: stamp.total_count,
-            retrieved: records.len(),
-            truncated: !stamp.complete,
-            skipped: Vec::new(),
+    let read_cached = |cache: Option<&Cache>| -> Result<CachedFetch, AppError> {
+        let cached = match cache {
+            Some(cache) => cache.read_fetch(&activity_molecule_id, &activity_query)?,
+            None => None,
         };
-        (
-            records,
-            fetch,
-            DataSource::Cache,
-            stamp.fetched_at,
-            stamp.chembl_release.clone(),
-        )
+        cached.ok_or_else(|| AppError::OfflineNoActivities {
+            chembl_id: activity_molecule_id.clone(),
+        })
+    };
+
+    let (records, fetch, provenance_source, fetched_at, release) = if use_cache {
+        let cached = read_cached(cache.as_deref())?;
+        progress(&format!("{} record(s) from cache", cached.records.len()));
+        from_cached_fetch(cached, DataSource::Cache, &activity_query, &mut warnings)
     } else if options.offline {
         return Err(AppError::OfflineNoActivities {
             chembl_id: activity_molecule_id,
@@ -574,14 +581,16 @@ pub fn load_compound(
                     skipped,
                 } = fetched;
                 if let Some(cache) = cache.as_deref_mut() {
-                    cache.put_activities(
+                    let saved = cache.put_activities(
                         &activity_molecule_id,
                         &activity_query,
                         &records,
                         total_count,
                         !truncated,
                         release.as_deref(),
-                    )?;
+                    );
+                    let what = format!("The records of {activity_molecule_id}");
+                    warn_if_unsaved(saved, &what, &mut warnings);
                 }
                 let fetch = FetchInfo {
                     total_count,
@@ -600,41 +609,20 @@ pub fn load_compound(
             Err(err) if err.is_retryable() && stamp.is_some() => {
                 // The network is unavailable but the cache has an older copy:
                 // use it, and say so rather than pretending it is current.
-                let stamp = stamp.clone().unwrap_or_else(|| FetchStamp {
-                    fetched_at: now_unix(),
-                    chembl_release: None,
-                    total_count: None,
-                    stored_records: 0,
-                    complete: true,
-                });
                 warnings.push(format!(
                     "ChEMBL could not be reached ({err}); the numbers below are the cached copy."
                 ));
-                let cache_ref = cache.as_deref().ok_or(AppError::OfflineNoActivities {
-                    chembl_id: activity_molecule_id.clone(),
-                })?;
-                let records = cache_ref.get_activities(&activity_molecule_id)?;
-                let fetch = FetchInfo {
-                    total_count: stamp.total_count,
-                    retrieved: records.len(),
-                    truncated: !stamp.complete,
-                    skipped: Vec::new(),
-                };
-                (
-                    records,
-                    fetch,
+                from_cached_fetch(
+                    read_cached(cache.as_deref())?,
                     DataSource::CacheAfterNetworkFailure,
-                    stamp.fetched_at,
-                    stamp.chembl_release.clone(),
+                    &activity_query,
+                    &mut warnings,
                 )
             }
             Err(err) => return Err(AppError::Api(err)),
         }
     };
 
-    if provenance_source != DataSource::Network {
-        warnings.extend(wider_fetch);
-    }
     warnings.extend(form_warnings(&compound.chembl_id, &records));
     if fetch.truncated {
         warnings.push(format!(
@@ -672,6 +660,46 @@ pub fn load_compound(
         },
         warnings,
     })
+}
+
+/// The records of a cached fetch, what it retrieved, and where it is from.
+type Read = (
+    Vec<ActivityRecord>,
+    FetchInfo,
+    DataSource,
+    i64,
+    Option<String>,
+);
+
+fn from_cached_fetch(
+    cached: CachedFetch,
+    source: DataSource,
+    query: &ActivityQuery,
+    warnings: &mut Vec<String>,
+) -> Read {
+    let CachedFetch {
+        type_set,
+        stamp,
+        records,
+    } = cached;
+    if type_set != type_set_key(query) {
+        warnings.push(format!(
+            "Cached records come from a wider fetch ({type_set}); the measurement types not asked for are filtered out below and counted."
+        ));
+    }
+    let fetch = FetchInfo {
+        total_count: stamp.total_count,
+        retrieved: records.len(),
+        truncated: !stamp.complete,
+        skipped: Vec::new(),
+    };
+    (
+        records,
+        fetch,
+        source,
+        stamp.fetched_at,
+        stamp.chembl_release,
+    )
 }
 
 /// How many records were measured on another form of the compound, such as a
@@ -769,8 +797,7 @@ fn resolve_compound(
             }
         };
         if let Some(cache) = cache {
-            cache.put_compound(&compound, None)?;
-            cache.put_alias(query, &compound.chembl_id)?;
+            warn_if_unsaved(cache.put_compound(&compound, None), &id, warnings);
         }
         return Ok(Resolved {
             compound,
@@ -778,18 +805,19 @@ fn resolve_compound(
         });
     }
 
-    // A name: the cache may already know what it resolved to, either because
-    // this term was searched before or because ChEMBL's own preferred name for
-    // a cached compound matches it.
+    // A name: an earlier search for it says what it stands for. That a cached
+    // compound has this name does not, since ChEMBL may know others that do;
+    // it only answers when ChEMBL cannot be asked.
     if !options.refresh
         && let Some(cache) = cache.as_deref()
-        && let Some(cached) = cache.find_by_name(query)?
-        && (options.offline || cached.is_fresh(options.max_age))
+        && let Some(cached) = if options.offline {
+            find_cached_name(cache, query)?
+        } else {
+            find_cached_search(cache, query)?
+        }
+        && (options.offline || cached.chosen.is_fresh(options.max_age))
     {
-        return Ok(Resolved {
-            compound: cached.compound,
-            other_matches: Vec::new(),
-        });
+        return Ok(cached.resolve(query, warnings));
     }
 
     if options.offline {
@@ -806,7 +834,7 @@ fn resolve_compound(
         Ok(matches) => matches,
         Err(err) => {
             let cached = match cache.as_deref() {
-                Some(cache) => cache.find_by_name(query)?,
+                Some(cache) => find_cached_name(cache, query)?,
                 None => None,
             };
             match (cached, err.is_retryable()) {
@@ -814,10 +842,7 @@ fn resolve_compound(
                     warnings.push(format!(
                         "ChEMBL could not be reached ({err}); `{query}` was resolved from the cache."
                     ));
-                    return Ok(Resolved {
-                        compound: cached.compound,
-                        other_matches: Vec::new(),
-                    });
+                    return Ok(cached.resolve(query, warnings));
                 }
                 _ => return Err(AppError::Api(err)),
             }
@@ -827,44 +852,94 @@ fn resolve_compound(
         return Err(AppError::CompoundNotFound(query.to_string()));
     }
 
-    // Prefer a parent compound over its salts, then the lowest ChEMBL ID, so
-    // the choice is deterministic rather than whatever order ChEMBL used.
-    matches.sort_by(|a, b| {
-        let a_is_parent = a
-            .parent_chembl_id
-            .as_deref()
-            .is_none_or(|p| p == a.chembl_id);
-        let b_is_parent = b
-            .parent_chembl_id
-            .as_deref()
-            .is_none_or(|p| p == b.chembl_id);
-        b_is_parent
-            .cmp(&a_is_parent)
-            .then_with(|| numeric_id(&a.chembl_id).cmp(&numeric_id(&b.chembl_id)))
-    });
-
+    matches.sort_by_key(preference);
     let compound = matches.remove(0);
-    if !matches.is_empty() {
-        warnings.push(format!(
-            "`{}` matched {} compounds in ChEMBL; showing {}. Pass a ChEMBL ID to choose another.",
-            query,
-            matches.len() + 1,
-            compound.chembl_id
-        ));
-    }
+    warn_if_ambiguous(query, &compound, &matches, "ChEMBL", warnings);
 
     if let Some(cache) = cache {
-        cache.put_compound(&compound, None)?;
-        cache.put_alias(query, &compound.chembl_id)?;
-        for other in &matches {
-            cache.put_compound(other, None)?;
-        }
+        let saved = cache.put_search(query, &compound, &matches);
+        warn_if_unsaved(saved, &compound.chembl_id, warnings);
     }
 
     Ok(Resolved {
         compound,
         other_matches: matches,
     })
+}
+
+/// Sorts the compounds a name matches: a parent before its salts, then the
+/// lowest ChEMBL ID, so the choice does not depend on whatever order ChEMBL
+/// or the cache used.
+fn preference(compound: &Compound) -> (bool, u64) {
+    let is_parent = compound
+        .parent_chembl_id
+        .as_deref()
+        .is_none_or(|parent| parent == compound.chembl_id);
+    (!is_parent, numeric_id(&compound.chembl_id))
+}
+
+fn warn_if_ambiguous(
+    query: &str,
+    chosen: &Compound,
+    others: &[Compound],
+    place: &str,
+    warnings: &mut Vec<String>,
+) {
+    if !others.is_empty() {
+        warnings.push(format!(
+            "`{query}` matched {} compounds in {place}; showing {}. Pass a ChEMBL ID to choose another.",
+            others.len() + 1,
+            chosen.chembl_id
+        ));
+    }
+}
+
+/// What the cache knows about a name.
+struct CachedName {
+    chosen: CachedCompound,
+    others: Vec<Compound>,
+    /// Where the matches were counted, for the warning.
+    place: &'static str,
+}
+
+impl CachedName {
+    fn resolve(self, query: &str, warnings: &mut Vec<String>) -> Resolved {
+        let compound = self.chosen.compound;
+        warn_if_ambiguous(query, &compound, &self.others, self.place, warnings);
+        Resolved {
+            compound,
+            other_matches: self.others,
+        }
+    }
+}
+
+/// What an earlier search for this name found.
+fn find_cached_search(cache: &Cache, query: &str) -> Result<Option<CachedName>, CacheError> {
+    let found = cache.find_search(query)?;
+    Ok(found.map(|(chosen, others)| CachedName {
+        chosen,
+        others,
+        place: "ChEMBL",
+    }))
+}
+
+/// The cached compound a name stands for, either because it was searched
+/// before or because it is ChEMBL's own preferred name.
+fn find_cached_name(cache: &Cache, query: &str) -> Result<Option<CachedName>, CacheError> {
+    if let Some(searched) = find_cached_search(cache, query)? {
+        return Ok(Some(searched));
+    }
+    let mut found = cache.find_by_pref_name(query)?;
+    if found.is_empty() {
+        return Ok(None);
+    }
+    found.sort_by_key(|cached| preference(&cached.compound));
+    let chosen = found.remove(0);
+    Ok(Some(CachedName {
+        chosen,
+        others: found.into_iter().map(|cached| cached.compound).collect(),
+        place: "the cache",
+    }))
 }
 
 fn numeric_id(chembl_id: &str) -> u64 {
@@ -938,9 +1013,8 @@ mod tests {
         };
 
         cache
-            .put_compound(&compound(), Some("ChEMBL_37"))
+            .put_search("imatinib", &compound(), &[])
             .expect("compound");
-        cache.put_alias("imatinib", "CHEMBL941").expect("alias");
         cache
             .put_activities(
                 "CHEMBL941",
@@ -1008,8 +1082,9 @@ mod tests {
     #[test]
     fn offline_with_a_compound_but_no_activities_says_so() {
         let mut cache = Cache::open_in_memory().expect("cache");
-        cache.put_compound(&compound(), None).expect("compound");
-        cache.put_alias("imatinib", "CHEMBL941").expect("alias");
+        cache
+            .put_search("imatinib", &compound(), &[])
+            .expect("compound");
         let options = RunOptions {
             offline: true,
             ..RunOptions::default()
@@ -1025,8 +1100,9 @@ mod tests {
     #[test]
     fn a_cached_fetch_for_other_types_is_not_reused() {
         let mut cache = Cache::open_in_memory().expect("cache");
-        cache.put_compound(&compound(), None).expect("compound");
-        cache.put_alias("imatinib", "CHEMBL941").expect("alias");
+        cache
+            .put_search("imatinib", &compound(), &[])
+            .expect("compound");
         let stored_query = ActivityQuery {
             standard_types: vec!["Ki".into()],
             max_records: 5_000,
@@ -1087,8 +1163,16 @@ mod tests {
             censored: crate::analysis::CensoredPolicy::Drop,
             ..Filters::default()
         };
-        assert_eq!(analyse(&loaded.records, &Filters::default()).counts.kept, 2);
-        assert_eq!(analyse(&loaded.records, &dropped).counts.kept, 1);
+        assert_eq!(
+            analyse(&loaded.records, "CHEMBL941", &Filters::default())
+                .counts
+                .kept,
+            2
+        );
+        assert_eq!(
+            analyse(&loaded.records, "CHEMBL941", &dropped).counts.kept,
+            1
+        );
         assert_eq!(loaded.into_report(&dropped).analysis.counts.kept, 1);
     }
 }

@@ -21,7 +21,7 @@ fn parsed_page() -> Vec<ActivityRecord> {
 #[test]
 fn real_data_is_never_pooled_across_type_assay_or_unit() {
     let records = parsed_page();
-    let analysis = analyse(&records, &Filters::default());
+    let analysis = analyse(&records, "CHEMBL941", &Filters::default());
 
     for group in &analysis.groups {
         let ids = &group.activity_ids;
@@ -45,7 +45,9 @@ fn real_data_is_never_pooled_across_type_assay_or_unit() {
                         .iter()
                         .find(|r| r.activity_id == **id)
                         .expect("record");
-                    record.has_exact_value() && record.data_validity_comment.is_none()
+                    record.has_exact_value()
+                        && record.data_validity_comment.is_none()
+                        && !record.potential_duplicate
                 })
                 .count();
             assert_eq!(
@@ -61,10 +63,12 @@ fn real_data_is_never_pooled_across_type_assay_or_unit() {
 #[test]
 fn the_abl1_binding_ic50_group_matches_a_hand_check() {
     // Hand-checked against the fixture: CHEMBL1862 / binding / IC50 / nM has
-    // seven records without a mutant, all exact, median 98 nM, range 38-1100.
+    // seven records without a mutant, all exact. ChEMBL marks the second 38 nM
+    // as a potential duplicate, which leaves 38, 40, 98, 110, 470 and 1100.
+    // Halfway between 98 and 110 on a log scale is 103.8; range 38-1100.
     // The two mutant records (T315I, T315N) are bounds, in rows of their own.
     let records = parsed_page();
-    let analysis = analyse(&records, &Filters::default());
+    let analysis = analyse(&records, "CHEMBL941", &Filters::default());
     let group = analysis
         .groups
         .iter()
@@ -78,8 +82,9 @@ fn the_abl1_binding_ic50_group_matches_a_hand_check() {
 
     assert_eq!(group.n_records, 7);
     let summary = group.summary.as_ref().expect("summary");
-    assert_eq!(summary.n, 7);
-    assert_eq!(summary.median, 98.0);
+    assert_eq!(group.n_potential_duplicate, 1);
+    assert_eq!(summary.n, 6);
+    assert!((summary.median - 103.827_7).abs() < 1e-3, "{summary:?}");
     assert_eq!(summary.min, 38.0);
     assert_eq!(summary.max, 1100.0);
     assert!(summary.has_spread());
@@ -90,7 +95,7 @@ fn the_abl1_binding_ic50_group_matches_a_hand_check() {
 fn each_abl1_mutant_keeps_its_own_kd() {
     // Read by hand from the fixture. Pooled, these seven gave a "median" of
     // 44 nM, which is only the Y253F value.
-    let analysis = analyse(&parsed_page(), &Filters::default());
+    let analysis = analyse(&parsed_page(), "CHEMBL941", &Filters::default());
     let mut found: Vec<(Option<&str>, usize, f64)> = analysis
         .groups
         .iter()
@@ -121,7 +126,7 @@ fn censored_records_in_real_data_stay_out_of_summaries() {
     let censored_total = records.iter().filter(|r| r.relation.is_censored()).count();
     assert!(censored_total > 0, "the fixture must contain censored rows");
 
-    let flagged = analyse(&records, &Filters::default());
+    let flagged = analyse(&records, "CHEMBL941", &Filters::default());
     let summarised: usize = flagged
         .groups
         .iter()
@@ -131,14 +136,16 @@ fn censored_records_in_real_data_stay_out_of_summaries() {
     let exact_unflagged = records
         .iter()
         .filter(|r| r.has_exact_value() && r.data_validity_comment.is_none())
+        .filter(|r| !r.potential_duplicate)
         .count();
     assert_eq!(
         summarised, exact_unflagged,
-        "only exact, unflagged values may be summarised"
+        "only exact, unflagged, unrepeated values may be summarised"
     );
 
     let dropped = analyse(
         &records,
+        "CHEMBL941",
         &Filters {
             censored: CensoredPolicy::Drop,
             ..Filters::default()
@@ -162,6 +169,7 @@ fn organism_filtering_on_real_data_reports_its_exclusions() {
     let records = parsed_page();
     let human = analyse(
         &records,
+        "CHEMBL941",
         &Filters {
             organism: Some("Homo sapiens".to_string()),
             ..Filters::default()
