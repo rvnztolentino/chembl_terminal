@@ -575,26 +575,35 @@ impl ConfidenceSummary {
 
     /// Build from the scores behind one row. `n_unknown` counts the assays
     /// whose score is not available, which is never read as a low score.
+    ///
+    /// With an even number of assays the median is the lower of the two
+    /// middle scores: a confidence score is a rank, so it is not averaged,
+    /// and the summary never reads better than the assays behind it.
     pub fn from_scores(scores: &[i64], n_unknown: usize) -> Self {
         let mut sorted: Vec<i64> = scores.to_vec();
         sorted.sort_unstable();
+        let middle = sorted.len().saturating_sub(1) / 2;
         Self {
             n_assays: sorted.len(),
             n_unknown,
             lowest: sorted.first().copied(),
-            median: sorted.get(sorted.len() / 2).copied(),
+            median: sorted.get(middle).copied(),
             lowest_description: None,
         }
     }
 }
 
 impl ActivityGroup {
-    /// True when the median rests on fewer than half of the row's records, so
-    /// it describes the measurable minority and reads more potent than the
-    /// whole row.
+    /// True when fewer than half of the row's records gave a measurable
+    /// number, so the median describes the measurable minority and reads more
+    /// potent than the whole row.
+    ///
+    /// Only records that gave no number at all count against it: a bound, an
+    /// inactive result, a missing value or an unusable relation. A record
+    /// left out as a potential duplicate or a flagged one carries a number of
+    /// its own, so leaving it out says nothing about potency.
     pub fn median_is_from_a_minority(&self) -> bool {
-        let n = self.summary.as_ref().map_or(0, |summary| summary.n);
-        n > 0 && n * 2 < self.n_records
+        self.summary.is_some() && self.n_exact * 2 < self.n_records
     }
 
     /// True when the values are spread too widely to summarise.
@@ -881,6 +890,11 @@ pub fn analyse(
 /// folded in as counts only, since they carry no number to summarise. With
 /// more than one candidate unit, which row they belong to would be a guess,
 /// so they stay where they are.
+///
+/// A record that carries a number but no unit is never folded: its number is
+/// not in the row's unit, and assuming one would summarise a fraction of
+/// control as a percentage. Those records keep a unit-less row of their own,
+/// with their own median.
 fn fold_unitless(buckets: &mut BTreeMap<GroupKey, Vec<&ActivityRecord>>) -> usize {
     // Index the rows that do have a unit once, rather than scanning every key
     // again for each unit-less row: a large compound has thousands of rows.
@@ -908,8 +922,20 @@ fn fold_unitless(buckets: &mut BTreeMap<GroupKey, Vec<&ActivityRecord>>) -> usiz
         let Some(records) = buckets.remove(&key) else {
             continue;
         };
-        folded += records.len();
-        buckets.entry(target).or_default().extend(records);
+        // Only a record with no number may join a row in another unit. One
+        // that carries a number stays behind, so it is summarised on its own
+        // rather than read as the row's unit.
+        let (movable, valued): (Vec<&ActivityRecord>, Vec<&ActivityRecord>) = records
+            .into_iter()
+            .partition(|record| record.value.is_none());
+        if !valued.is_empty() {
+            buckets.insert(key, valued);
+        }
+        if !movable.is_empty() {
+            // Only what actually moved is counted, so the note stays true.
+            folded += movable.len();
+            buckets.entry(target).or_default().extend(movable);
+        }
     }
     folded
 }
@@ -1020,6 +1046,16 @@ fn build_group(
     let mut year_max: Option<i64> = None;
 
     for record in records {
+        // Only records with no number are ever folded in from another unit;
+        // see `fold_unitless`. A number in a different unit would be
+        // summarised as if it were in this row's, so it must never get here.
+        debug_assert!(
+            record.units == key.units || record.value.is_none(),
+            "activity {} carries {:?} in a {:?} row",
+            record.activity_id,
+            record.units,
+            key.units
+        );
         activity_ids.push(record.activity_id);
         if let Some(assay) = record.assay_chembl_id.as_deref()
             && !assay_ids.iter().any(|seen| seen == assay)
@@ -1179,11 +1215,7 @@ fn build_notes(
     for section in Section::ALL {
         let rows = groups.iter().filter(|g| g.section == section).count();
         if rows > 0 {
-            notes.push(format!(
-                "{rows} row(s) under \"{}\": {}.",
-                section.heading(),
-                section.describe()
-            ));
+            notes.push(section_note(section, rows));
         }
     }
 
@@ -1276,7 +1308,17 @@ fn build_notes(
 
     if folded > 0 {
         notes.push(format!(
-            "{folded} record(s) carry no units, usually because they report an inactive result. They are counted in the row of the same target and measurement type rather than forming a row of their own."
+            "{folded} record(s) carry neither a value nor units, usually because they report an inactive result. They are counted in the row of the same target and measurement type rather than forming a row of their own."
+        ));
+    }
+
+    let unitless_rows = groups
+        .iter()
+        .filter(|g| g.key.units.is_none() && g.summary.is_some())
+        .count();
+    if unitless_rows > 0 {
+        notes.push(format!(
+            "{unitless_rows} row(s) hold values ChEMBL records without units (UNIT 'none'). They are summarised on their own, never counted in a row that has a unit: a bare number is not known to be a percentage."
         ));
     }
 
@@ -1327,6 +1369,18 @@ fn build_notes(
     }
 
     notes
+}
+
+/// What one section holds, and how many rows of it the report has.
+///
+/// Built in one place so a filter applied after the notes (such as
+/// `--assay-confidence`) can restate the count without the two disagreeing.
+pub fn section_note(section: Section, rows: usize) -> String {
+    format!(
+        "{rows} row(s) under \"{}\": {}.",
+        section.heading(),
+        section.describe()
+    )
 }
 
 /// A warning about case when a filter named a type whose spelling is not
@@ -1617,6 +1671,151 @@ mod tests {
                 .iter()
                 .any(|group| group.key.units.is_none() && group.n_records == 2)
         );
+    }
+
+    /// A record with no units but a number of its own is not in the row's
+    /// unit: ChEMBL records fractions of control that way, and pooling them
+    /// with percentages would summarise two different quantities as one.
+    #[test]
+    fn a_value_without_units_is_never_folded_into_a_row_that_has_one() {
+        let unitless_value = |id: i64, value: f64| ActivityRecord {
+            units: None,
+            ..record(id, "CHEMBL1862", "B", "IC50", "=", Some(value))
+        };
+        let records = vec![
+            record(1, "CHEMBL1862", "B", "IC50", "=", Some(10.0)),
+            record(2, "CHEMBL1862", "B", "IC50", "=", Some(20.0)),
+            inactive(3, "CHEMBL1862", "Inactive", None),
+            inactive(4, "CHEMBL1862", "Not active", None),
+            unitless_value(5, 1.24),
+        ];
+        let analysis = analyse(&records, "CHEMBL941", &kinds(), &Filters::default());
+
+        assert_eq!(analysis.groups.len(), 2, "the value keeps a row of its own");
+        let measured = analysis
+            .groups
+            .iter()
+            .find(|group| group.key.units.as_deref() == Some("nM"))
+            .expect("the nM row");
+        // The two records with no value fold in; the fold changes neither the
+        // median nor its sample size.
+        assert_eq!(measured.n_records, 4);
+        assert_eq!(measured.n_without_units, 2);
+        let summary = measured.summary.as_ref().expect("a median");
+        assert_eq!(summary.n, 2);
+        assert_eq!(summary.max, 20.0, "1.24 is not in this row");
+
+        let bare = analysis
+            .groups
+            .iter()
+            .find(|group| group.key.units.is_none())
+            .expect("the unit-less row");
+        assert_eq!(bare.n_records, 1);
+        assert_eq!(bare.summary.as_ref().expect("its own median").median, 1.24);
+
+        // The invariant the fixtures test asserts, on data that holds a
+        // counterexample: only a record with no value crosses units.
+        for group in &analysis.groups {
+            for id in &group.activity_ids {
+                let record = records
+                    .iter()
+                    .find(|r| r.activity_id == *id)
+                    .expect("a grouped record");
+                if record.units != group.key.units {
+                    assert_eq!(record.units, None, "activity {id}");
+                    assert_eq!(record.value, None, "activity {id}");
+                }
+            }
+        }
+
+        // Only what moved is counted, so the note stays true.
+        assert_eq!(
+            analysis
+                .notes
+                .iter()
+                .filter(|note| note.contains("2 record(s) carry neither a value nor units"))
+                .count(),
+            1,
+            "{:?}",
+            analysis.notes
+        );
+    }
+
+    #[test]
+    fn unit_less_records_that_all_carry_values_fold_nowhere() {
+        let unitless_value = |id: i64, value: f64| ActivityRecord {
+            units: None,
+            ..record(id, "CHEMBL1862", "B", "IC50", "=", Some(value))
+        };
+        let records = vec![
+            record(1, "CHEMBL1862", "B", "IC50", "=", Some(10.0)),
+            unitless_value(2, 0.97),
+            unitless_value(3, 1.02),
+        ];
+        let analysis = analyse(&records, "CHEMBL941", &kinds(), &Filters::default());
+
+        assert_eq!(analysis.groups.len(), 2);
+        let bare = analysis
+            .groups
+            .iter()
+            .find(|group| group.key.units.is_none())
+            .expect("the unit-less row");
+        assert_eq!(bare.n_records, 2);
+        assert_eq!(bare.n_without_units, 2);
+        assert_eq!(bare.summary.as_ref().expect("a median").n, 2);
+
+        let notes = analysis.notes.join("\n");
+        assert!(
+            !notes.contains("carry neither a value nor units"),
+            "{notes}"
+        );
+        assert!(
+            notes.contains("values ChEMBL records without units"),
+            "{notes}"
+        );
+    }
+
+    /// The mark says the median is biased towards potency, which holds only
+    /// when the records left out gave no measurable number at all.
+    #[test]
+    fn a_median_left_short_by_duplicates_is_not_called_biased() {
+        let duplicate = |id: i64, value: f64| ActivityRecord {
+            potential_duplicate: true,
+            ..record(id, "CHEMBL1862", "B", "IC50", "=", Some(value))
+        };
+        let records = vec![
+            record(1, "CHEMBL1862", "B", "IC50", "=", Some(10.0)),
+            duplicate(2, 11.0),
+            duplicate(3, 12.0),
+            duplicate(4, 13.0),
+        ];
+        let analysis = analyse(&records, "CHEMBL941", &kinds(), &Filters::default());
+        let group = &analysis.groups[0];
+        assert_eq!(group.summary.as_ref().expect("a median").n, 1);
+        assert_eq!(group.n_records, 4);
+        assert!(
+            !group.median_is_from_a_minority(),
+            "the other records carry numbers: nothing says the median reads potent"
+        );
+        assert!(
+            !analysis.notes.join("\n").contains("biased towards potency"),
+            "{:?}",
+            analysis.notes
+        );
+    }
+
+    #[test]
+    fn an_even_number_of_assays_takes_the_lower_middle_confidence_score() {
+        // Not 9: a score is a rank, and the summary never reads better than
+        // the assays behind it.
+        let two = ConfidenceSummary::from_scores(&[4, 9], 0);
+        assert_eq!((two.lowest, two.median), (Some(4), Some(4)));
+
+        let four = ConfidenceSummary::from_scores(&[9, 8, 4, 9], 0);
+        assert_eq!((four.lowest, four.median), (Some(4), Some(8)));
+
+        let three = ConfidenceSummary::from_scores(&[9, 4, 8], 0);
+        assert_eq!((three.lowest, three.median), (Some(4), Some(8)));
     }
 
     #[test]

@@ -7,7 +7,7 @@ mod support;
 use std::time::Duration;
 
 use chembl_api::{ChemblClient, ClientConfig, TargetRef};
-use chembl_terminal::analysis::{CensoredPolicy, Filters};
+use chembl_terminal::analysis::{ActivityGroup, CensoredPolicy, Filters};
 use chembl_terminal::app::{
     DataSource, Loaded, ProteinInfo, RunOptions, TargetProteinInfo, load_compound,
     variants_for_target,
@@ -187,7 +187,7 @@ fn every_filter_in_force_is_on_the_results_screen() {
             "Bounds: flagged, not averaged",
             "ChEMBL warnings: not in medians",
             "Duplicates: not in medians",
-            "Sort: N, largest first",
+            "Sort: N, largest first (a target's rows together)",
             "300 records",
         ] {
             assert!(
@@ -1141,4 +1141,76 @@ fn print_screens() {
     let info = abl1_protein(&explorer);
     explorer.put_protein("CHEMBL1862", info);
     println!("{}", screen(&mut explorer, 100, 34));
+}
+
+/// The default sort is the table's own order: within a section each target's
+/// rows stay together, with Ki and Kd before IC50 and EC50, which is what the
+/// help screen promises. Sorting by n alone would put an IC50 of six
+/// measurements above the Ki of the same target.
+#[test]
+fn the_default_sort_keeps_a_targets_rows_together_with_ki_first() {
+    let explorer = explorer();
+    assert_eq!(explorer.sort, Sort::SampleSize);
+    let groups: Vec<_> = explorer
+        .rows
+        .iter()
+        .map(|&i| &explorer.analysis.groups[i])
+        .collect();
+
+    // A target appears in one block only.
+    let mut seen: Vec<(&str, Option<&str>)> = Vec::new();
+    for pair in groups.windows(2) {
+        fn target(g: &ActivityGroup) -> (&str, Option<&str>) {
+            (g.key.target.chembl_id.as_str(), g.key.variant.as_deref())
+        }
+        if target(pair[0]) != target(pair[1]) {
+            seen.push(target(pair[0]));
+            assert!(
+                !seen.contains(&target(pair[1])),
+                "{:?} appears in two separate blocks",
+                target(pair[1])
+            );
+        } else {
+            // Inside one target: binding constants before functional ones.
+            let rank = |g: &chembl_terminal::analysis::ActivityGroup| match g
+                .key
+                .standard_type
+                .to_ascii_uppercase()
+                .as_str()
+            {
+                "KI" => 0,
+                "KD" => 1,
+                "IC50" => 2,
+                "EC50" => 3,
+                _ => 4,
+            };
+            assert!(
+                rank(pair[0]) <= rank(pair[1]),
+                "{} before {} for the same target",
+                pair[1].key.standard_type,
+                pair[0].key.standard_type
+            );
+        }
+    }
+
+    // The fixture holds exactly that case: ABL1 Ki above ABL1 IC50, though
+    // the IC50 row has the larger sample.
+    let abl1: Vec<&_> = groups
+        .iter()
+        .filter(|g| g.key.target.chembl_id == "CHEMBL1862" && g.key.variant.is_none())
+        .collect();
+    let ki = abl1
+        .iter()
+        .position(|g| g.key.standard_type == "Ki")
+        .expect("a Ki row");
+    let ic50 = abl1
+        .iter()
+        .position(|g| g.key.standard_type == "IC50")
+        .expect("an IC50 row");
+    assert!(ki < ic50, "Ki must come before IC50");
+    assert!(
+        abl1[ic50].summary.as_ref().map_or(0, |s| s.n)
+            > abl1[ki].summary.as_ref().map_or(0, |s| s.n),
+        "the IC50 row has the larger sample, so n alone would have ranked it first"
+    );
 }

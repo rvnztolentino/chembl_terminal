@@ -22,10 +22,11 @@ concentrations are calculated on a log scale, everything else on a linear one.
 
 Rows are split into sections by what ChEMBL calls the target: single proteins
 and complexes, then chimeric proteins, then protein families, then cells and
-organisms, then unchecked and non-molecular rows. Only the first two support a
-statement about potency at a named protein; a cell or organism row is a
-phenotypic readout. --limit applies to each section. A target's own rows stay
-together, with Ki and Kd before IC50 and EC50.
+organisms, then unchecked and non-molecular rows. Only the first supports a
+statement about potency at a named protein: a chimeric row is potency at the
+fusion construct rather than at either protein alone, and a cell or organism
+row is a phenotypic readout. --limit applies to each section. A target's own
+rows stay together, with Ki and Kd before IC50 and EC50.
 
 IC50 and EC50 depend on the conditions of the assay that produced them: for a
 kinase on the ATP concentration (Cheng-Prusoff), for cells on seeding density
@@ -36,10 +37,12 @@ pchembl_value, never computed here.
 Records that report a bound ('>' or '<') are flagged, never treated as exact
 values, and missing data is counted rather than filled in. A record ChEMBL
 reports as inactive is counted as a result of its own, not as a missing value.
-When a row's median rests on fewer than half of its records it is marked as
-coming from the measurable minority, which reads more potent than the row as a
-whole; a row whose values span more than 100-fold is marked as too widely
-spread for a median. Potential duplicates and records with a ChEMBL warning are
+When fewer than half of a row's records gave a measurable number, the rest
+reporting a bound or an inactive result, the row is marked as summarised from
+the measurable minority, which reads more potent than the row as a whole; a row
+whose values span more than 100-fold is marked as too widely spread for a
+median. A value ChEMBL records without units keeps a row of its own, never
+counted in a row that has one. Potential duplicates and records with a ChEMBL warning are
 counted but left out of the summaries. Every filter in force is printed above
 the results.
 
@@ -162,19 +165,22 @@ pub struct CompoundArgs {
     pub show_records: bool,
 
     /// Add a CONF column with ChEMBL's assay confidence (0 to 9) for the rows
-    /// shown, and optionally hide rows below a minimum.
+    /// shown, and with =MIN show only rows scored MIN or more.
     ///
     /// Off by default: it asks ChEMBL about the assays behind the rows on
     /// show, not the whole compound, so an ordinary lookup stays as fast as
-    /// it was. The answers are cached. A row whose score ChEMBL does not give
-    /// is reported as unknown and is never hidden. The interactive view does
+    /// it was. The answers are cached. With a minimum, a section is scored
+    /// row by row until --limit rows pass, so no row is shown without a
+    /// score. A row whose score ChEMBL does not give is shown as '?' and is
+    /// never hidden: no score is not a low score. The interactive view does
     /// not have this flag.
     #[arg(
         long,
         value_name = "MIN",
         num_args = 0..=1,
         require_equals = true,
-        default_missing_value = "0"
+        default_missing_value = "0",
+        value_parser = clap::value_parser!(i64).range(0..=9)
     )]
     pub assay_confidence: Option<i64>,
 

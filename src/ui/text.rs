@@ -289,12 +289,12 @@ fn render_groups(out: &mut Page, report: &Report, options: &RenderOptions) {
     );
     let _ = writeln!(
         out,
-        "       ½ median from the measurable minority, so biased towards potency · ↔ values too widely spread for a median"
+        "       ½ fewer than half the records gave a measurable number, the rest being bounds or inactives, so the median is biased towards potency · ↔ values too widely spread for a median"
     );
     if optional.confidence {
         let _ = writeln!(
             out,
-            "CONF   ChEMBL's own confidence that the assays behind the row measure the named target, lowest-median of 9; ? when ChEMBL gives none"
+            "CONF   ChEMBL's own confidence that the assays behind the row measure the named target, lowest-median of 9; ? when no score is known"
         );
     }
 }
@@ -913,7 +913,7 @@ mod tests {
         assert!(row.contains('↔'), "the wide spread is marked: {row}");
         assert!(row.contains("¬1"), "the inactive record is counted: {row}");
         assert!(
-            text.contains("½ median from the measurable minority"),
+            text.contains("½ fewer than half the records gave a measurable number"),
             "the legend explains it:\n{text}"
         );
         assert!(text.contains("¬n reported inactive"), "{text}");
@@ -925,8 +925,9 @@ mod tests {
         let plain = render(&report, &RenderOptions::default());
         assert!(!plain.contains("CONF"), "off by default:\n{plain}");
 
-        report.analysis.groups[0].confidence =
-            Some(crate::analysis::ConfidenceSummary::from_scores(&[4, 9], 1));
+        report.analysis.groups[0].confidence = Some(
+            crate::analysis::ConfidenceSummary::from_scores(&[4, 9, 9], 1),
+        );
         let text = render(&report, &RenderOptions::default());
         let row = text
             .lines()

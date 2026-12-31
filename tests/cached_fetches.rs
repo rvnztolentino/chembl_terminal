@@ -819,22 +819,14 @@ fn assay_confidence_is_asked_for_once_and_can_hide_the_weakest_rows() {
         "off by default"
     );
 
-    let rows = vec![0];
     add_assay_confidence(
         &mut report,
-        &rows,
+        25,
         None,
         Some(&mut client(&server)),
         Some(&mut cache),
         |_| {},
     );
-    let assay_requests = |server: &TestServer| {
-        server
-            .requests()
-            .iter()
-            .filter(|r| r.target.contains("/assay.json"))
-            .count()
-    };
     assert_eq!(assay_requests(&server), 1);
     let confidence = report.analysis.groups[0]
         .confidence
@@ -849,7 +841,7 @@ fn assay_confidence_is_asked_for_once_and_can_hide_the_weakest_rows() {
         .into_report(&Filters::default());
     add_assay_confidence(
         &mut again,
-        &rows,
+        25,
         Some(5),
         Some(&mut client(&server)),
         Some(&mut cache),
@@ -866,4 +858,300 @@ fn assay_confidence_is_asked_for_once_and_can_hide_the_weakest_rows() {
         "{:?}",
         again.analysis.notes
     );
+}
+
+/// One record per target, each with an assay of its own, so a section holds
+/// several rows that can be scored differently.
+fn rows_with_assays(targets: &[&str]) -> Vec<serde_json::Value> {
+    targets
+        .iter()
+        .zip(1..)
+        .map(|(target, id)| {
+            let mut record = activity_as(id, "CHEMBL941", Some("CHEMBL941"), "Ki");
+            record["target_chembl_id"] = serde_json::json!(target);
+            record["target_pref_name"] = serde_json::json!(format!("Target {target}"));
+            record["assay_chembl_id"] = serde_json::json!(format!("CHEMBL90000{id}"));
+            record
+        })
+        .collect()
+}
+
+/// A server that answers assay lookups with the scores given, by position.
+/// `None` is an assay ChEMBL holds but gives no confidence score for.
+fn serve_scored(records: Vec<serde_json::Value>, scores: Vec<Option<i64>>) -> TestServer {
+    TestServer::start(move |target, _| {
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        if !path.ends_with("/assay.json") {
+            return filtering_reply(target, &records);
+        }
+        let asked: Vec<String> = query
+            .split('&')
+            .find_map(|part| part.strip_prefix("assay_chembl_id__in="))
+            .map(|ids| ids.split("%2C").map(str::to_string).collect())
+            .unwrap_or_default();
+        let assays: Vec<serde_json::Value> = scores
+            .iter()
+            .zip(1..)
+            .map(|(score, id)| (format!("CHEMBL90000{id}"), score))
+            .filter(|(id, _)| asked.contains(id))
+            .map(|(id, score)| {
+                serde_json::json!({
+                    "assay_chembl_id": id,
+                    "confidence_score": score,
+                    "confidence_description": score.map(|_| "Homologous single protein target assigned"),
+                    "bao_label": "single protein format",
+                })
+            })
+            .collect();
+        Reply::json(
+            serde_json::json!({
+                "page_meta": { "limit": 200, "offset": 0, "previous": null, "next": null,
+                               "total_count": assays.len() },
+                "assays": assays,
+            })
+            .to_string(),
+        )
+    })
+}
+
+fn assay_requests(server: &TestServer) -> usize {
+    server
+        .requests()
+        .iter()
+        .filter(|r| r.target.contains("/assay.json"))
+        .count()
+}
+
+/// Four rows, two of them weak: a run with a minimum must show the two that
+/// pass, not fill the gap with rows it never looked up.
+#[test]
+fn a_minimum_confidence_never_shows_a_row_it_did_not_score() {
+    let targets = ["CHEMBL8001", "CHEMBL8002", "CHEMBL8003", "CHEMBL8004"];
+    let server = serve_scored(
+        rows_with_assays(&targets),
+        vec![Some(9), Some(1), Some(1), Some(8)],
+    );
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut cache = cache(dir.path());
+    let mut report = load("CHEMBL941", &options(&DEFAULT_TYPES), &server, &mut cache)
+        .into_report(&Filters::default());
+    assert_eq!(report.analysis.groups.len(), 4);
+    let section = report.analysis.groups[0].section;
+    assert!(
+        report.analysis.groups.iter().all(|g| g.section == section),
+        "the four rows share a section"
+    );
+
+    add_assay_confidence(
+        &mut report,
+        2,
+        Some(7),
+        Some(&mut client(&server)),
+        Some(&mut cache),
+        |_| {},
+    );
+
+    let shown: Vec<&str> = report
+        .analysis
+        .groups
+        .iter()
+        .take(2)
+        .map(|group| group.key.target.chembl_id.as_str())
+        .collect();
+    assert_eq!(shown, ["CHEMBL8001", "CHEMBL8004"], "the 9 and the 8");
+    for group in report.analysis.groups.iter().take(2) {
+        let confidence = group.confidence.as_ref().expect("a resolved score");
+        assert!(
+            confidence.lowest.is_some_and(|lowest| lowest >= 7),
+            "no row is shown without a score of 7 or more: {confidence:?}"
+        );
+    }
+    assert!(
+        report
+            .analysis
+            .notes
+            .iter()
+            .any(|note| note.starts_with("2 row(s) are hidden")),
+        "{:?}",
+        report.analysis.notes
+    );
+    // The per-section count the notes gave is restated, not left to
+    // disagree with the table.
+    assert!(
+        report
+            .analysis
+            .notes
+            .iter()
+            .any(|note| note.starts_with("2 row(s) under")),
+        "{:?}",
+        report.analysis.notes
+    );
+}
+
+/// A score ChEMBL does not give is not a low score.
+#[test]
+fn rows_chembl_scores_for_none_are_kept_and_reported_as_unknown() {
+    let server = serve_scored(
+        rows_with_assays(&["CHEMBL8001", "CHEMBL8002"]),
+        vec![None, None],
+    );
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut cache = cache(dir.path());
+    let mut report = load("CHEMBL941", &options(&DEFAULT_TYPES), &server, &mut cache)
+        .into_report(&Filters::default());
+
+    add_assay_confidence(
+        &mut report,
+        2,
+        Some(7),
+        Some(&mut client(&server)),
+        Some(&mut cache),
+        |_| {},
+    );
+
+    assert_eq!(report.analysis.groups.len(), 2, "nothing is hidden");
+    for group in &report.analysis.groups {
+        let confidence = group.confidence.as_ref().expect("a lookup");
+        assert_eq!(confidence.lowest, None);
+        assert_eq!(confidence.n_unknown, 1, "looked up, and ChEMBL gives none");
+    }
+    let notes = report.analysis.notes.join("\n");
+    assert!(notes.contains("show '?' in CONF"), "{notes}");
+    assert!(!notes.contains("could not be looked up"), "{notes}");
+    assert!(!notes.contains("are hidden"), "{notes}");
+}
+
+/// Without a minimum the flag still costs one lookup for the whole table.
+#[test]
+fn asking_without_a_minimum_scores_only_the_rows_on_show() {
+    let targets = ["CHEMBL8001", "CHEMBL8002", "CHEMBL8003", "CHEMBL8004"];
+    let server = serve_scored(
+        rows_with_assays(&targets),
+        vec![Some(9), Some(1), Some(1), Some(8)],
+    );
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut cache = cache(dir.path());
+    let mut report = load("CHEMBL941", &options(&DEFAULT_TYPES), &server, &mut cache)
+        .into_report(&Filters::default());
+
+    add_assay_confidence(
+        &mut report,
+        2,
+        None,
+        Some(&mut client(&server)),
+        Some(&mut cache),
+        |_| {},
+    );
+
+    assert_eq!(
+        assay_requests(&server),
+        1,
+        "one request for the whole table"
+    );
+    assert_eq!(report.analysis.groups.len(), 4, "nothing is hidden");
+    let scored = report
+        .analysis
+        .groups
+        .iter()
+        .filter(|group| group.confidence.is_some())
+        .count();
+    assert_eq!(scored, 2, "only the rows on show");
+}
+
+/// A section where almost nothing reaches the minimum is not scanned to its
+/// end: scoring stops, and the rows it never asked about are not shown, so
+/// no row appears without a score.
+#[test]
+fn a_section_that_stops_short_shows_no_unscored_row() {
+    let targets: Vec<String> = (1..=210).map(|n| format!("CHEMBL8{n:04}")).collect();
+    let names: Vec<&str> = targets.iter().map(String::as_str).collect();
+    let server = serve_scored(rows_with_assays(&names), vec![Some(1); 210]);
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut cache = cache(dir.path());
+    let mut report = load(
+        "CHEMBL941",
+        &RunOptions {
+            max_records: 500,
+            ..options(&DEFAULT_TYPES)
+        },
+        &server,
+        &mut cache,
+    )
+    .into_report(&Filters::default());
+    assert_eq!(report.analysis.groups.len(), 210);
+
+    add_assay_confidence(
+        &mut report,
+        3,
+        Some(7),
+        Some(&mut client(&server)),
+        Some(&mut cache),
+        |_| {},
+    );
+
+    assert!(
+        report.analysis.groups.is_empty(),
+        "nothing passes, and no unscored row stands in"
+    );
+    let notes = report.analysis.notes.join("\n");
+    assert!(notes.contains("200 row(s) are hidden"), "{notes}");
+    assert!(
+        notes.contains("10 further row(s)") && notes.contains("were not scored"),
+        "{notes}"
+    );
+    // Scoring stopped at the cap rather than asking about every row.
+    assert!(
+        assay_requests(&server) <= 14,
+        "{} assay requests",
+        assay_requests(&server)
+    );
+}
+
+/// "ChEMBL gives no score" is a statement about ChEMBL. It must not be made
+/// when ChEMBL was never asked, or did not answer.
+#[test]
+fn a_lookup_that_never_happened_is_not_reported_as_no_score() {
+    let records = rows_with_assays(&["CHEMBL8001", "CHEMBL8002"]);
+    let server = TestServer::start(move |target, _| {
+        if target.contains("/assay.json") {
+            return Reply::status(500, "{}");
+        }
+        filtering_reply(target, &records)
+    });
+    for (case, offline) in [("offline", true), ("failed request", false)] {
+        for minimum in [None, Some(7)] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let mut cache = cache(dir.path());
+            let mut report = load("CHEMBL941", &options(&DEFAULT_TYPES), &server, &mut cache)
+                .into_report(&Filters::default());
+            let mut online = client(&server);
+            add_assay_confidence(
+                &mut report,
+                2,
+                minimum,
+                (!offline).then_some(&mut online),
+                Some(&mut cache),
+                |_| {},
+            );
+
+            assert_eq!(report.analysis.groups.len(), 2, "{case}: nothing is hidden");
+            let notes = report.analysis.notes.join("\n");
+            assert!(
+                !notes.contains("ChEMBL gives no confidence score"),
+                "{case}: {notes}"
+            );
+            assert!(
+                notes.contains("2 row(s) have assays whose confidence could not be looked up"),
+                "{case}: {notes}"
+            );
+            assert!(
+                report
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("assay confidence")),
+                "{case}: {:?}",
+                report.warnings
+            );
+        }
+    }
 }

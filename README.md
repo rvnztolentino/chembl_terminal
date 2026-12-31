@@ -52,26 +52,28 @@ residues marked. To try it, open `chembl tui imatinib`, type `/t315i`, press
 
 ## Reading results
 
-- Rows are split into sections by what ChEMBL calls the target: single proteins
-  and complexes, then chimeric proteins, families, cells and organisms, then
-  unchecked and non-molecular. Only the first two are a potency at a named
-  protein; a cell row is a phenotypic readout. `--limit` applies per section.
-- Ki, Kd, IC50 and EC50 are never mixed, nor are assay types, units or mutants.
-  A target's rows stay together, Ki and Kd first.
-- IC50 and EC50 depend on assay conditions (ATP concentration, cell seeding,
-  incubation time); Ki and Kd do not. Km is a substrate constant.
-- Every median is a summary, with its sample size and spread. Concentrations use
-  a log-scale median: 1 and 10,000 nM give 100.
-- Bounds (`>`), missing values and inactive results (`¬n`) are counted, never
-  averaged or estimated.
-- `½` marks a median resting on fewer than half of the row's records. It reads
-  more potent than the row. `↔` marks values spanning over 100-fold.
-- pCHEMBL is ChEMBL's own value, never computed here.
+Rows are grouped by target type, most reliable first. Only single proteins and
+complexes show potency at a named protein. Cell rows describe a response of the
+whole cell.
+
+- Medians are summaries, shown with sample size (`N`) and spread.
+  Concentrations use a log scale.
+- Ki, Kd, IC50, EC50, assay types, units and mutants are never mixed.
+- IC50 and EC50 depend on assay conditions. Compare papers with care.
+- Bounds (`>`), inactive results and missing values are counted, never averaged.
 - Duplicates and flagged records are left out of medians
-  (`--include-duplicates`, `--include-flagged`). Salts are pooled, counted `&n`.
-- `--show-records` lists the measurements. `--assay-confidence` adds a CONF
-  column, ChEMBL's assay confidence (0 to 9) for the rows shown; `=7` hides
-  those below 7.
+  (`--include-duplicates`, `--include-flagged`).
+- pCHEMBL is ChEMBL's own value, never computed here.
+
+| Flag | Meaning |
+|---|---|
+| `½` | Under half the records gave a number. The median may look too potent. |
+| `↔` | Values too spread out for one median |
+| `¬n` | Records reported inactive |
+| `&n` | Records on another form, such as a salt |
+
+`--limit` applies per section. `--show-records` lists the measurements.
+`--assay-confidence=7` hides rows ChEMBL scores below 7 of 9.
 
 ## Development
 

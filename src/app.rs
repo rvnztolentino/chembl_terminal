@@ -1,13 +1,16 @@
 //! Orchestration: resolve a compound, get its activities from the cache or
 //! the network, and hand a plain report to the UI layer.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use serde::Serialize;
 use thiserror::Error;
 
-use crate::analysis::{Analysis, ConfidenceSummary, Filters, TargetKinds, analyse};
+use crate::analysis::{
+    ActivityGroup, Analysis, ConfidenceSummary, Filters, Section, TargetKinds, analyse,
+    section_note,
+};
 use crate::cache::{Cache, CacheError, CachedCompound, CachedFetch, type_set_key};
 use crate::protein::{Mutations, place};
 use crate::uniprot::{ProteinEntry, UniprotClient, UniprotError};
@@ -765,116 +768,357 @@ fn load_target_kinds(
     kinds
 }
 
-/// Ask ChEMBL how firmly the assays behind `rows` are tied to their target,
-/// and record it on those rows.
+/// Rows looked up per request while filling a section under a minimum. One
+/// request carries hundreds of assay IDs, so asking about a stretch of rows
+/// at once costs no more requests than asking about one.
+const ROWS_PER_LOOKUP: usize = 16;
+
+/// Rows of one section scored at most, so a section of weak rows cannot turn
+/// into a request for every row a compound has.
+const ROWS_SCANNED_CAP: usize = 200;
+
+/// Ask ChEMBL how firmly the assays behind the rows on show are tied to their
+/// target, and record it on those rows.
 ///
-/// Only the rows named are looked up, since a compound can have thousands;
-/// answers are cached, so a second run with the flag asks for nothing. Rows
-/// whose lowest known score is below `minimum` are removed, and counted in a
-/// note; a row whose score is unknown is kept and said to be unknown.
+/// `limit` is the renderer's own per-section limit, since only the rows a
+/// reader will see are looked up: a compound can have thousands. Answers are
+/// cached, so a second run with the flag asks for nothing.
+///
+/// Without a `minimum`, exactly the rows on show are scored. With one, the
+/// rows that pass are decided before the renderer chooses what to show: each
+/// section is walked in table order, scoring as it goes, until `limit` rows
+/// pass or the section runs out. Rows below the minimum are removed and
+/// counted in a note, so no unscored row can take a hidden row's place. A row
+/// ChEMBL gives no score for is never read as a low score: it stays, shown
+/// with `?`, and is counted in a note of its own.
 pub fn add_assay_confidence(
     report: &mut Report,
-    rows: &[usize],
+    limit: usize,
     minimum: Option<i64>,
     client: Option<&mut ChemblClient>,
     cache: Option<&mut Cache>,
-    mut progress: impl FnMut(&str),
+    progress: impl FnMut(&str),
 ) {
-    let mut wanted: Vec<String> = rows
+    let per_section = limit.max(1);
+    let mut scores = AssayScores {
+        known: BTreeMap::new(),
+        looked_up: BTreeSet::new(),
+        unanswered: BTreeSet::new(),
+        client,
+        cache,
+        warnings: Vec::new(),
+        progress,
+    };
+
+    // Which rows each section holds, in table order.
+    let sections: Vec<(Section, Vec<usize>)> = Section::ALL
         .iter()
-        .filter_map(|&row| report.analysis.groups.get(row))
-        .flat_map(|group| group.assay_ids.iter().cloned())
+        .map(|&section| {
+            let rows: Vec<usize> = report
+                .analysis
+                .groups
+                .iter()
+                .enumerate()
+                .filter(|(_, group)| group.section == section)
+                .map(|(row, _)| row)
+                .collect();
+            (section, rows)
+        })
+        .filter(|(_, rows)| !rows.is_empty())
         .collect();
-    wanted.sort();
-    wanted.dedup();
-    if wanted.is_empty() {
+
+    // One lookup for the rows a run without a minimum would show, so the
+    // common case costs a single request for the whole table.
+    let first: Vec<usize> = sections
+        .iter()
+        .flat_map(|(_, rows)| rows.iter().copied().take(per_section))
+        .collect();
+    scores.resolve(&assay_ids(&report.analysis.groups, &first));
+    if minimum.is_none() {
+        // Exactly the rows on show, which is what the flag's help promises.
+        for row in first {
+            if let Some(group) = report.analysis.groups.get_mut(row) {
+                group.confidence = Some(scores.summarise(group));
+            }
+        }
+        finish_confidence(
+            report,
+            &mut scores,
+            None,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &[],
+        );
         return;
     }
+    let minimum = minimum.unwrap_or_default();
 
-    let mut known: Vec<AssayInfo> = Vec::new();
-    let mut cache = cache;
-    if let Some(cache) = cache.as_deref() {
-        match cache.get_assays(&wanted) {
-            Ok(found) => known = found,
-            Err(error) => report
-                .warnings
-                .push(format!("Cached assay confidence unreadable: {error}")),
+    // Rows below the minimum, and rows a capped section never asked about:
+    // both leave the table, but they are counted apart, since only the first
+    // is a statement about the assays.
+    let mut hidden: BTreeSet<usize> = BTreeSet::new();
+    let mut dropped: BTreeSet<usize> = BTreeSet::new();
+    let mut counts: Vec<(Section, usize, usize)> = Vec::new();
+    for (section, rows) in &sections {
+        let mut passed = 0;
+        let mut walked = 0;
+        let mut hidden_here = 0;
+        // A section where almost everything is weak would otherwise be walked
+        // to its end, which for a well-studied compound is a thousand rows
+        // and a request for every one of them. Scoring stops here instead,
+        // with a note, rather than asking ChEMBL about rows no one asked for.
+        let scan = rows.len().min(per_section.max(ROWS_SCANNED_CAP));
+        while walked < scan && passed < per_section {
+            let row = rows[walked];
+            // Score the next stretch of rows together when this one has not
+            // been looked up yet.
+            if !scores.is_resolved(&report.analysis.groups[row]) {
+                let end = (walked + per_section.max(ROWS_PER_LOOKUP)).min(scan);
+                scores.resolve(&assay_ids(&report.analysis.groups, &rows[walked..end]));
+            }
+            let group = &mut report.analysis.groups[row];
+            let summary = scores.summarise(group);
+            // An unknown score is not a low score: such a row passes, and
+            // says it was looked up and came back empty.
+            let passes = summary.lowest.is_none_or(|lowest| lowest >= minimum);
+            group.confidence = Some(summary);
+            if passes {
+                passed += 1;
+            } else {
+                hidden.insert(row);
+                hidden_here += 1;
+            }
+            walked += 1;
+        }
+        // The quota went unfilled only when scoring stopped at the cap. The
+        // rows past that point were never looked up, so they are not shown
+        // either: a row with no score must not take a scored row's place.
+        let unscored = if passed < per_section {
+            rows.len() - walked
+        } else {
+            0
+        };
+        if unscored > 0 {
+            dropped.extend(rows[walked..].iter().copied());
+            report.analysis.notes.push(format!(
+                "{unscored} further row(s) under \"{}\" were not scored and are not shown: only {walked} of its rows were asked about, and {passed} of those reach {minimum} (--assay-confidence). Drop the minimum to see the whole section.",
+                section.heading()
+            ));
+        }
+        counts.push((*section, rows.len(), rows.len() - hidden_here - unscored));
+    }
+
+    finish_confidence(
+        report,
+        &mut scores,
+        Some(minimum),
+        &hidden,
+        &dropped,
+        &counts,
+    );
+}
+
+/// The assays behind `rows`, each once.
+fn assay_ids(groups: &[ActivityGroup], rows: &[usize]) -> Vec<String> {
+    let mut ids: Vec<String> = rows
+        .iter()
+        .filter_map(|&row| groups.get(row))
+        .flat_map(|group| group.assay_ids.iter().cloned())
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+/// Remove the rows below the minimum, restate the per-section counts the
+/// notes gave before the filter, and report what came back without a score.
+fn finish_confidence(
+    report: &mut Report,
+    scores: &mut AssayScores<'_, impl FnMut(&str)>,
+    minimum: Option<i64>,
+    hidden: &BTreeSet<usize>,
+    dropped: &BTreeSet<usize>,
+    counts: &[(Section, usize, usize)],
+) {
+    report.warnings.append(&mut scores.warnings);
+
+    if let Some(minimum) = minimum {
+        if !hidden.is_empty() {
+            report.analysis.notes.push(format!(
+                "{} row(s) are hidden because ChEMBL's lowest assay confidence for them is below {minimum} (--assay-confidence). Every row shown in their place was scored too.",
+                hidden.len()
+            ));
+        }
+        if !hidden.is_empty() || !dropped.is_empty() {
+            let mut row = 0;
+            report.analysis.groups.retain(|_| {
+                let keep = !hidden.contains(&row) && !dropped.contains(&row);
+                row += 1;
+                keep
+            });
+        }
+        // The notes were written before this filter, so the counts they give
+        // are restated rather than left to disagree with the table.
+        for &(section, before, after) in counts {
+            if before == after {
+                continue;
+            }
+            let was = section_note(section, before);
+            if after == 0 {
+                report.analysis.notes.retain(|note| *note != was);
+            } else if let Some(note) = report.analysis.notes.iter_mut().find(|note| **note == was) {
+                *note = section_note(section, after);
+            }
         }
     }
-    let missing: Vec<String> = wanted
-        .iter()
-        .filter(|id| !known.iter().any(|assay| &&assay.assay_chembl_id == id))
-        .cloned()
-        .collect();
 
-    if !missing.is_empty() {
-        match client {
-            Some(client) => {
-                progress(&format!(
-                    "Looking up ChEMBL's confidence for {} assay(s)...",
-                    missing.len()
-                ));
-                match client.assays(&missing) {
-                    Ok(found) => {
-                        if let Some(cache) = cache.as_mut()
-                            && let Err(error) = cache.put_assays(&found)
-                        {
-                            report
-                                .warnings
-                                .push(format!("Assay confidence was not cached: {error}"));
-                        }
-                        known.extend(found);
-                    }
-                    Err(error) => report.warnings.push(format!(
-                        "ChEMBL's assay confidence could not be fetched ({error}); it is reported as not known."
-                    )),
+    // Only an answer from ChEMBL supports "ChEMBL gives no score"; an assay
+    // that could not be looked up is counted apart.
+    let (mut unanswered, mut unscored) = (0, 0);
+    for group in &report.analysis.groups {
+        let Some(confidence) = &group.confidence else {
+            continue;
+        };
+        if scores.is_unanswered(group) {
+            unanswered += 1;
+        } else if confidence.lowest.is_none() {
+            unscored += 1;
+        }
+    }
+    if unanswered > 0 {
+        report.analysis.notes.push(format!(
+            "{unanswered} row(s) have assays whose confidence could not be looked up, so CONF is '?' or covers only part of the row. That is not a low score, and it does not hide a row."
+        ));
+    }
+    if unscored > 0 {
+        report.analysis.notes.push(format!(
+            "{unscored} row(s) show '?' in CONF: their assays were looked up and ChEMBL gives no confidence score for them. That is not a low score, so such a row is never hidden."
+        ));
+    }
+}
+
+/// ChEMBL's assay confidence, from the cache first and then the network,
+/// remembering what it has already asked about so no assay is fetched twice.
+struct AssayScores<'a, F> {
+    /// By assay ID: a row's scores are looked up by key, not by scanning
+    /// every assay fetched so far.
+    known: BTreeMap<String, AssayInfo>,
+    /// Every assay asked about, including those ChEMBL gives no score for.
+    looked_up: BTreeSet<String>,
+    /// Assays asked about without an answer: offline, or a failed request.
+    unanswered: BTreeSet<String>,
+    client: Option<&'a mut ChemblClient>,
+    cache: Option<&'a mut Cache>,
+    warnings: Vec<String>,
+    progress: F,
+}
+
+impl<F: FnMut(&str)> AssayScores<'_, F> {
+    /// Whether every assay behind `group` has been looked up.
+    fn is_resolved(&self, group: &ActivityGroup) -> bool {
+        group.assay_ids.iter().all(|id| self.looked_up.contains(id))
+    }
+
+    /// Whether any assay behind `group` could not be looked up.
+    fn is_unanswered(&self, group: &ActivityGroup) -> bool {
+        group
+            .assay_ids
+            .iter()
+            .any(|id| self.unanswered.contains(id))
+    }
+
+    /// Look up the assays not asked about yet.
+    fn resolve(&mut self, ids: &[String]) {
+        let wanted: Vec<String> = ids
+            .iter()
+            .filter(|id| !self.looked_up.contains(*id))
+            .cloned()
+            .collect();
+        if wanted.is_empty() {
+            return;
+        }
+        // Asked about now, whatever comes back: a second pass must not
+        // request the same assays again.
+        self.looked_up.extend(wanted.iter().cloned());
+
+        if let Some(cache) = self.cache.as_deref() {
+            match cache.get_assays(&wanted) {
+                Ok(found) => self.remember(found),
+                Err(error) => self
+                    .warnings
+                    .push(format!("Cached assay confidence unreadable: {error}")),
+            }
+        }
+        let missing: Vec<String> = wanted
+            .into_iter()
+            .filter(|id| !self.known.contains_key(id))
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+
+        let Some(client) = self.client.as_deref_mut() else {
+            self.unanswered.extend(missing);
+            let note = "ChEMBL's assay confidence is not cached and cannot be fetched offline; it is reported as not known.".to_string();
+            if !self.warnings.contains(&note) {
+                self.warnings.push(note);
+            }
+            return;
+        };
+        (self.progress)(&format!(
+            "Looking up ChEMBL's confidence for {} assay(s)...",
+            missing.len()
+        ));
+        match client.assays(&missing) {
+            Ok(found) => {
+                if let Some(cache) = self.cache.as_deref_mut()
+                    && let Err(error) = cache.put_assays(&found)
+                {
+                    self.warnings
+                        .push(format!("Assay confidence was not cached: {error}"));
+                }
+                self.remember(found);
+            }
+            Err(error) => {
+                self.unanswered.extend(missing);
+                let note = format!(
+                    "ChEMBL's assay confidence could not be fetched ({error}); it is reported as not known."
+                );
+                if !self.warnings.contains(&note) {
+                    self.warnings.push(note);
                 }
             }
-            None => report.warnings.push(
-                "ChEMBL's assay confidence is not cached and cannot be fetched offline; it is reported as not known."
-                    .to_string(),
-            ),
         }
     }
 
-    let score = |id: &String| -> Option<i64> {
-        known
-            .iter()
-            .find(|assay| &assay.assay_chembl_id == id)
-            .and_then(|assay| assay.confidence_score)
-    };
-    for &row in rows {
-        let Some(group) = report.analysis.groups.get_mut(row) else {
-            continue;
+    /// Keep what came back, by assay ID.
+    fn remember(&mut self, found: Vec<AssayInfo>) {
+        self.known.extend(
+            found
+                .into_iter()
+                .map(|assay| (assay.assay_chembl_id.clone(), assay)),
+        );
+    }
+
+    /// What the scores say about one row.
+    fn summarise(&self, group: &ActivityGroup) -> ConfidenceSummary {
+        let score = |id: &String| -> Option<i64> {
+            self.known.get(id).and_then(|assay| assay.confidence_score)
         };
         let scores: Vec<i64> = group.assay_ids.iter().filter_map(score).collect();
         let unknown = group.assay_ids.len() - scores.len();
         let mut summary = ConfidenceSummary::from_scores(&scores, unknown);
+        // ChEMBL's wording for the lowest score, from this row's own assay:
+        // another row's assay may share the score but not the reason.
         summary.lowest_description = summary.lowest.and_then(|lowest| {
-            known
+            group
+                .assay_ids
                 .iter()
+                .filter_map(|id| self.known.get(id))
                 .find(|assay| assay.confidence_score == Some(lowest))
                 .and_then(|assay| assay.confidence_description.clone())
         });
-        group.confidence = Some(summary);
-    }
-
-    if let Some(minimum) = minimum {
-        let before = report.analysis.groups.len();
-        report.analysis.groups.retain(|group| {
-            group
-                .confidence
-                .as_ref()
-                .and_then(|confidence| confidence.lowest)
-                // An unknown score is not a low score: the row stays.
-                .is_none_or(|lowest| lowest >= minimum)
-        });
-        let hidden = before - report.analysis.groups.len();
-        if hidden > 0 {
-            report.analysis.notes.push(format!(
-                "{hidden} row(s) are hidden because ChEMBL's lowest assay confidence for them is below {minimum} (--assay-confidence)."
-            ));
-        }
+        summary
     }
 }
 

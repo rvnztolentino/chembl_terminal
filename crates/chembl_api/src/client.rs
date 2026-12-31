@@ -84,9 +84,10 @@ const TARGET_FIELDS: &str = "target_chembl_id,pref_name,organism,target_type";
 const ASSAY_FIELDS: &str = "assay_chembl_id,confidence_score,confidence_description,bao_label";
 
 /// IDs per request for the bulk lookups. Measured against ChEMBL on
-/// 2026-12-31: 200 IDs answer in 8-14 s, the same as 50, so this is four
-/// times fewer requests for the same data. A batch ChEMBL is too slow for is
-/// halved, down to one ID per request.
+/// 2026-12-31: 50 IDs answer in about 7 s and 200 in 8-14 s, so a batch of
+/// 200 is a little slower per request but needs four times fewer of them,
+/// which is the larger saving. A batch ChEMBL is too slow for is halved,
+/// down to one ID per request.
 const MAX_BATCH_IDS: usize = 200;
 
 /// Fields requested for an activity row.

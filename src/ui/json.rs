@@ -94,15 +94,20 @@ pub fn render(report: &Report, show_records: bool) -> Result<String, serde_json:
              ('>', '<', '>=', '<=') are listed in `censored_values` and never summarised. \
              Records with no value are counted in `n_missing_value` and never interpolated. \
              `target_kind` is ChEMBL's target_type as this tool reads it, and `section` groups the rows by \
-             it: `proteins` (one named protein or complex) and `chimeric` support a statement about potency \
-             at a target, `families` does not say which member was measured, `phenotypic` is a cell or \
+             it: only `proteins` (one named protein or complex) supports a statement about potency at a \
+             named protein, `chimeric` is potency at a fusion construct rather than at either protein \
+             alone, `families` does not say which member was measured, `phenotypic` is a cell or \
              organism readout, `unverified` covers unchecked, ADMET and non-molecular rows, and \
              `unknown-type` means the type was not looked up. `n_inactive` counts records ChEMBL reports as \
              inactive, which are results rather than missing values and are not counted in \
-             `n_missing_value`; `n_without_units` counts records folded in that carry no unit. \
+             `n_missing_value`; `n_without_units` counts records with no unit; only records that also carry no value are folded \
+             into a row that has one, so a value recorded without units keeps a row of its own, with \
+             `units` null. \
              `median_pchembl` and `n_pchembl` report ChEMBL's own pchembl_value and are never computed \
              here. `confidence` is present only with --assay-confidence and holds ChEMBL's assay confidence \
-             scores (0 to 9) for the assays behind the row.",
+             scores (0 to 9) for the assays behind the row; it is null for a row that was not looked \
+             up, which is not a statement about its assays. With --assay-confidence=MIN, rows whose \
+             lowest score is below MIN are not in `groups` at all, and the notes say how many went.",
         report,
         records,
     };

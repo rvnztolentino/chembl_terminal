@@ -34,7 +34,8 @@ pub enum Screen {
 /// Row order in the results table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sort {
-    /// Largest sample first.
+    /// Table order: within a section, the target with the largest sample
+    /// first, with that target's own rows kept together.
     SampleSize,
     Target,
     /// Lowest median first, but only among rows with the same measurement
@@ -53,7 +54,7 @@ impl Sort {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::SampleSize => "N, largest first",
+            Self::SampleSize => "N, largest first (a target's rows together)",
             Self::Target => "target name",
             Self::Median => "median, lowest first within each type and unit",
         }
@@ -559,9 +560,12 @@ fn compare_groups(sort: Sort, a: &ActivityGroup, b: &ActivityGroup) -> Ordering 
         return by_section;
     }
     match sort {
-        // Rows arrive with equal samples already in a sensible order, and
-        // the sort is stable.
-        Sort::SampleSize => n(b).cmp(&n(a)),
+        // The report already arrives in this order: within a section, the
+        // target with the largest sample first, each target's rows together
+        // with Ki and Kd before IC50 and EC50. Sorting by n alone would
+        // split a target's rows apart and put an IC50 above its own Ki, so
+        // the arrival order is kept (the sort is stable).
+        Sort::SampleSize => Ordering::Equal,
         Sort::Target => name(a)
             .cmp(&name(b))
             .then_with(|| a.key.target.chembl_id.cmp(&b.key.target.chembl_id))
