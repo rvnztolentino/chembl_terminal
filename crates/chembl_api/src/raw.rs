@@ -11,8 +11,8 @@ use serde::de::{self, Unexpected};
 use serde::{Deserialize, Deserializer};
 
 use crate::domain::{
-    ActivityRecord, AssayType, Compound, CompoundProperties, Relation, TargetDetail, TargetProtein,
-    TargetRef,
+    ActivityRecord, AssayInfo, AssayType, Compound, CompoundProperties, Relation, TargetDetail,
+    TargetProtein, TargetRef, TargetSummary,
 };
 
 /// `page_meta` block attached to every list response.
@@ -170,6 +170,65 @@ pub struct RawTarget {
     /// Absent when the request narrowed the fields with `only=`.
     #[serde(default)]
     pub target_components: Vec<RawTargetComponent>,
+}
+
+/// `GET /target.json?target_chembl_id__in=...`
+#[derive(Debug, Clone, Deserialize)]
+pub struct RawTargetList {
+    #[serde(default)]
+    pub targets: Vec<RawTarget>,
+    #[serde(default)]
+    pub page_meta: PageMeta,
+}
+
+/// `GET /assay.json?assay_chembl_id__in=...`
+#[derive(Debug, Clone, Deserialize)]
+pub struct RawAssayList {
+    #[serde(default)]
+    pub assays: Vec<RawAssay>,
+    #[serde(default)]
+    pub page_meta: PageMeta,
+}
+
+/// One assay, as far as the confidence fields go.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RawAssay {
+    pub assay_chembl_id: String,
+    #[serde(default, deserialize_with = "de_opt_i64")]
+    pub confidence_score: Option<i64>,
+    #[serde(default)]
+    pub confidence_description: Option<String>,
+    #[serde(default)]
+    pub bao_label: Option<String>,
+}
+
+impl RawAssay {
+    pub fn into_domain(self) -> AssayInfo {
+        let text = |value: Option<String>| value.filter(|text| !text.trim().is_empty());
+        AssayInfo {
+            assay_chembl_id: self.assay_chembl_id,
+            // 0 to 9; anything else is not a score ChEMBL defines.
+            confidence_score: self
+                .confidence_score
+                .filter(|score| (0..=9).contains(score)),
+            confidence_description: text(self.confidence_description),
+            bao_label: text(self.bao_label),
+        }
+    }
+}
+
+impl RawTarget {
+    /// The target and its type, without the components.
+    pub fn into_summary(self) -> TargetSummary {
+        TargetSummary {
+            target: TargetRef {
+                chembl_id: self.target_chembl_id,
+                pref_name: self.pref_name,
+                organism: self.organism.filter(|o| !o.trim().is_empty()),
+            },
+            target_type: self.target_type.filter(|t| !t.trim().is_empty()),
+        }
+    }
 }
 
 /// One entry of a target's `target_components`.

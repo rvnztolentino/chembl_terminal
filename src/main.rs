@@ -10,9 +10,9 @@ use clap::{CommandFactory, Parser};
 
 use chembl_api::{ChemblClient, ClientConfig, DEFAULT_BASE_URL};
 use chembl_terminal::analysis::Filters;
-use chembl_terminal::app::{AppError, ProteinFetcher, load_compound, run_compound};
+use chembl_terminal::app::{self, AppError, ProteinFetcher, load_compound, run_compound};
 use chembl_terminal::cache::{Cache, CacheError, default_cache_path};
-use chembl_terminal::ui::{json, text, tui};
+use chembl_terminal::ui::{self, json, text, tui};
 use chembl_terminal::uniprot::{UniprotClient, UniprotConfig};
 use chembl_terminal::util::{format_age, format_utc, now_unix, printable};
 use chembl_terminal::{
@@ -106,8 +106,22 @@ fn run_query(cli: &Cli) -> Result<(), Failure> {
         }
     };
 
-    let report = run_compound(query, &options, client.as_mut(), cache.as_mut(), progress)
+    let mut report = run_compound(query, &options, client.as_mut(), cache.as_mut(), progress)
         .map_err(app_failure)?;
+
+    if let Some(minimum) = cli.compound.assay_confidence {
+        // Only the rows on show, so a lookup of an ordinary compound does not
+        // turn into thousands of requests.
+        let rows = ui::shown_rows(&report.analysis.groups, cli.compound.limit);
+        app::add_assay_confidence(
+            &mut report,
+            &rows,
+            (minimum > 0).then_some(minimum),
+            client.as_mut(),
+            cache.as_mut(),
+            progress,
+        );
+    }
 
     let rendered = if cli.compound.json {
         json::render(&report, cli.compound.show_records)

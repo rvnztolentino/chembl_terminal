@@ -11,7 +11,9 @@ use chembl_api::{
     ActivityQuery, ActivityRecord, ChemblClient, ClientConfig, Compound, CompoundProperties,
 };
 use chembl_terminal::analysis::Filters;
-use chembl_terminal::app::{DataSource, Loaded, ProteinFetcher, RunOptions, load_compound};
+use chembl_terminal::app::{
+    DataSource, Loaded, ProteinFetcher, RunOptions, add_assay_confidence, load_compound,
+};
 use chembl_terminal::cache::{Cache, type_set_key};
 use chembl_terminal::uniprot::{UniprotClient, UniprotConfig};
 use support::{Reply, TestServer, activity_as, filtering_reply, fixture};
@@ -674,4 +676,194 @@ fn a_failed_protein_write_is_a_warning_not_a_lost_result() {
             info.warnings
         );
     }
+}
+
+#[test]
+fn target_types_are_fetched_once_and_then_read_from_the_cache() {
+    let server = serve(one_of_each(&["Ki", "IC50"]));
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut cache = cache(dir.path());
+
+    let target_requests = |server: &TestServer| -> Vec<String> {
+        server
+            .requests()
+            .iter()
+            .filter(|r| r.target.contains("/target.json"))
+            .map(|r| r.target.clone())
+            .collect()
+    };
+
+    let first = load("CHEMBL941", &options(&DEFAULT_TYPES), &server, &mut cache);
+    let asked = target_requests(&server);
+    assert_eq!(asked.len(), 1, "one batch for every target: {asked:?}");
+    assert!(
+        asked[0].contains("only=target_chembl_id%2Cpref_name%2Corganism%2Ctarget_type"),
+        "{asked:?}"
+    );
+    assert_eq!(first.target_kinds.len(), 1, "the fixture has one target");
+    assert_eq!(
+        first
+            .into_report(&Filters::default())
+            .analysis
+            .groups
+            .iter()
+            .map(|group| group.target_kind.label())
+            .collect::<Vec<&str>>(),
+        // What ChEMBL really calls CHEMBL2111414, the fixture's target.
+        ["protein family", "protein family"]
+    );
+
+    let again = load("CHEMBL941", &options(&DEFAULT_TYPES), &server, &mut cache);
+    assert_eq!(
+        target_requests(&server).len(),
+        1,
+        "the second run asks ChEMBL nothing about the targets"
+    );
+    assert_eq!(again.target_kinds.len(), 1);
+
+    // A types-only row must not stand in for the protein screen's own fetch,
+    // which needs the target's components.
+    let body = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/uniprot_P00519_P11274.json"),
+    )
+    .expect("fixture");
+    let uniprot_server = TestServer::start(move |_, _| Reply::json(body.clone()));
+    let uniprot = UniprotClient::new(UniprotConfig {
+        base_url: uniprot_server.base_url(),
+        ..UniprotConfig::new("chembl_terminal-tests")
+    })
+    .expect("client");
+    let fixtures = TestServer::start_with_fixtures();
+    let mut fetcher = ProteinFetcher::new(
+        Some(client(&fixtures)),
+        Some(uniprot),
+        Some(Cache::open(&dir.path().join("cache.sqlite3")).expect("cache")),
+        Duration::from_secs(86_400),
+    );
+    let info = fetcher.load("CHEMBL1862", &[]).expect("the protein screen");
+    assert_eq!(
+        info.proteins.len(),
+        1,
+        "the components are fetched, not assumed absent"
+    );
+}
+
+#[test]
+fn offline_leaves_the_target_type_unknown_and_says_so() {
+    let server = serve(one_of_each(&["Ki"]));
+
+    // A fresh cache, so nothing is known about the targets.
+    let records = {
+        let empty = tempfile::tempdir().expect("temp dir");
+        let mut cold = cache(empty.path());
+        load("CHEMBL941", &options(&DEFAULT_TYPES), &server, &mut cold).records
+    };
+    assert_eq!(records.len(), 1);
+
+    let offline = RunOptions {
+        offline: true,
+        ..options(&DEFAULT_TYPES)
+    };
+    let empty = tempfile::tempdir().expect("temp dir");
+    let mut without_types = cache(empty.path());
+    without_types
+        .put_activities(
+            "CHEMBL941",
+            &ActivityQuery {
+                standard_types: DEFAULT_TYPES.iter().map(|t| t.to_string()).collect(),
+                max_records: 5_000,
+            },
+            &records,
+            None,
+            true,
+            None,
+        )
+        .expect("activities");
+
+    let loaded = load_compound(
+        "CHEMBL941",
+        &offline,
+        None,
+        Some(&mut without_types),
+        |_| {},
+    )
+    .expect("offline run");
+    assert!(loaded.target_kinds.is_empty());
+    let warning = loaded
+        .warnings
+        .iter()
+        .find(|warning| warning.contains("target type"))
+        .expect("a warning naming the unknown types");
+    assert!(warning.contains("offline"), "{warning}");
+
+    let report = loaded.into_report(&Filters::default());
+    assert!(
+        report
+            .analysis
+            .groups
+            .iter()
+            .all(|group| group.target_kind.label() == "type unknown")
+    );
+}
+
+#[test]
+fn assay_confidence_is_asked_for_once_and_can_hide_the_weakest_rows() {
+    let server = serve(one_of_each(&["Ki"]));
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut cache = cache(dir.path());
+    let loaded = load("CHEMBL941", &options(&DEFAULT_TYPES), &server, &mut cache);
+    let mut report = loaded.into_report(&Filters::default());
+    assert_eq!(report.analysis.groups.len(), 1);
+    assert!(
+        report.analysis.groups[0].confidence.is_none(),
+        "off by default"
+    );
+
+    let rows = vec![0];
+    add_assay_confidence(
+        &mut report,
+        &rows,
+        None,
+        Some(&mut client(&server)),
+        Some(&mut cache),
+        |_| {},
+    );
+    let assay_requests = |server: &TestServer| {
+        server
+            .requests()
+            .iter()
+            .filter(|r| r.target.contains("/assay.json"))
+            .count()
+    };
+    assert_eq!(assay_requests(&server), 1);
+    let confidence = report.analysis.groups[0]
+        .confidence
+        .as_ref()
+        .expect("a score");
+    assert_eq!(confidence.lowest, Some(4), "the saved assay's own score");
+    assert_eq!(confidence.n_unknown, 0);
+
+    // Cached: a second run asks nothing, and a minimum above the score hides
+    // the row and says so.
+    let mut again = load("CHEMBL941", &options(&DEFAULT_TYPES), &server, &mut cache)
+        .into_report(&Filters::default());
+    add_assay_confidence(
+        &mut again,
+        &rows,
+        Some(5),
+        Some(&mut client(&server)),
+        Some(&mut cache),
+        |_| {},
+    );
+    assert_eq!(assay_requests(&server), 1, "the score was cached");
+    assert!(again.analysis.groups.is_empty());
+    assert!(
+        again
+            .analysis
+            .notes
+            .iter()
+            .any(|note| note.contains("--assay-confidence")),
+        "{:?}",
+        again.analysis.notes
+    );
 }

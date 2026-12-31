@@ -1,0 +1,32 @@
+{
+    "assays": [
+        {
+            "assay_chembl_id": "CHEMBL846551",
+            "bao_label": "protein format",
+            "confidence_description": "Multiple homologous protein targets may be assigned",
+            "confidence_score": 4,
+            "description": "Inhibition of Abl tyrosine kinase"
+        },
+        {
+            "assay_chembl_id": "CHEMBL1000601",
+            "bao_label": "cell-based format",
+            "confidence_description": "Target assigned is non-molecular",
+            "confidence_score": 1,
+            "description": "Cytotoxicity against human GIST48 cells assessed as effect on cell viability after 3 to 6 days by luciferase based luminescence assay"
+        },
+        {
+            "assay_chembl_id": "CHEMBL1022427",
+            "bao_label": "cell-based format",
+            "confidence_description": "Target assigned is non-molecular",
+            "confidence_score": 1,
+            "description": "Cytotoxicity against human K562 cells after 72 hrs by alamar-blue cell viability assay"
+        }
+    ],
+    "page_meta": {
+        "limit": 50,
+        "next": null,
+        "offset": 0,
+        "previous": null,
+        "total_count": 3
+    }
+}

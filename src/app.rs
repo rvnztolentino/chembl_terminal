@@ -7,14 +7,14 @@ use std::time::Duration;
 use serde::Serialize;
 use thiserror::Error;
 
-use crate::analysis::{Analysis, Filters, analyse};
+use crate::analysis::{Analysis, ConfidenceSummary, Filters, TargetKinds, analyse};
 use crate::cache::{Cache, CacheError, CachedCompound, CachedFetch, type_set_key};
 use crate::protein::{Mutations, place};
 use crate::uniprot::{ProteinEntry, UniprotClient, UniprotError};
 use crate::util::now_unix;
 use chembl_api::{
-    ActivityFetch, ActivityQuery, ActivityRecord, ApiError, ChemblClient, Compound, SkipReason,
-    TargetDetail, TargetRef, looks_like_chembl_id, normalise_chembl_id,
+    ActivityFetch, ActivityQuery, ActivityRecord, ApiError, AssayInfo, ChemblClient, Compound,
+    SkipReason, TargetDetail, TargetRef, looks_like_chembl_id, normalise_chembl_id,
 };
 
 #[derive(Debug, Error)]
@@ -117,6 +117,8 @@ pub struct Report {
     /// these to show.
     #[serde(skip)]
     pub records: Vec<ActivityRecord>,
+    #[serde(skip)]
+    pub target_kinds: TargetKinds,
     pub fetch: FetchInfo,
     pub provenance: Provenance,
     /// Things the user must know about these numbers.
@@ -137,6 +139,9 @@ pub struct Loaded {
     /// records cover all of its forms.
     pub activity_molecule_chembl_id: String,
     pub records: Vec<ActivityRecord>,
+    /// ChEMBL's `target_type` for the targets in `records`, as far as it is
+    /// known; a target missing here is reported as unknown, never guessed.
+    pub target_kinds: TargetKinds,
     pub fetch: FetchInfo,
     pub provenance: Provenance,
     /// Things the user must know about these records.
@@ -147,8 +152,14 @@ impl Loaded {
     /// Filter and summarise the records into a finished report.
     pub fn into_report(self, filters: &Filters) -> Report {
         Report {
-            analysis: analyse(&self.records, &self.compound.chembl_id, filters),
+            analysis: analyse(
+                &self.records,
+                &self.compound.chembl_id,
+                &self.target_kinds,
+                filters,
+            ),
             records: self.records,
+            target_kinds: self.target_kinds,
             query: self.query,
             compound: self.compound,
             other_matches: self.other_matches,
@@ -623,6 +634,15 @@ pub fn load_compound(
         }
     };
 
+    let target_kinds = load_target_kinds(
+        &records,
+        options,
+        client.as_deref_mut(),
+        cache.as_deref_mut(),
+        &mut warnings,
+        &mut progress,
+    );
+
     warnings.extend(form_warnings(&compound.chembl_id, &records));
     if fetch.truncated {
         warnings.push(format!(
@@ -647,6 +667,7 @@ pub fn load_compound(
         other_matches,
         activity_molecule_chembl_id: activity_molecule_id,
         records,
+        target_kinds,
         fetch,
         provenance: Provenance {
             source: provenance_source,
@@ -660,6 +681,201 @@ pub fn load_compound(
         },
         warnings,
     })
+}
+
+/// ChEMBL's `target_type` for every target in `records`.
+///
+/// Types come from the cache first, so a second run asks for nothing, unless
+/// `--refresh` asks ChEMBL again. What is missing is fetched in batches; a
+/// failure or being offline leaves those targets unknown, with a warning, and
+/// never stops the report.
+fn load_target_kinds(
+    records: &[ActivityRecord],
+    options: &RunOptions,
+    client: Option<&mut ChemblClient>,
+    cache: Option<&mut Cache>,
+    warnings: &mut Vec<String>,
+    progress: &mut impl FnMut(&str),
+) -> TargetKinds {
+    let wanted: Vec<String> = records
+        .iter()
+        .map(|record| record.target.chembl_id.as_str())
+        .collect::<std::collections::BTreeSet<&str>>()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    if wanted.is_empty() {
+        return TargetKinds::default();
+    }
+
+    let mut kinds = TargetKinds::default();
+    let mut cache = cache;
+    let mut missing = wanted.clone();
+    // --refresh asks ChEMBL again, here too.
+    if let Some(cache) = cache.as_deref().filter(|_| !options.refresh) {
+        match cache.get_target_types(&wanted) {
+            Ok(known) => {
+                for (id, kind) in &known {
+                    kinds.insert(id.clone(), kind.as_deref());
+                }
+                missing.retain(|id| !known.iter().any(|(known, _)| known == id));
+            }
+            Err(error) => warnings.push(format!("Cached target types unreadable: {error}")),
+        }
+    }
+    if missing.is_empty() {
+        return kinds;
+    }
+
+    let Some(client) = client else {
+        warnings.push(format!(
+            "The target type of {} target(s) is not known{}, so those rows are listed under \"type not known\" rather than assumed to be proteins.",
+            missing.len(),
+            if options.offline { " (offline)" } else { "" }
+        ));
+        return kinds;
+    };
+
+    progress(&format!(
+        "Looking up the type of {} target(s)...",
+        missing.len()
+    ));
+    match client.targets(&missing) {
+        Ok(found) => {
+            for summary in &found {
+                kinds.insert(summary.target.chembl_id.clone(), summary.target_type.as_deref());
+            }
+            if let Some(cache) = cache.as_mut()
+                && let Err(error) = cache.put_target_types(&found)
+            {
+                warnings.push(format!("Target types were not cached: {error}"));
+            }
+            let absent = missing.len() - found.len();
+            if absent > 0 {
+                warnings.push(format!(
+                    "ChEMBL returned no type for {absent} target(s); those rows are listed under \"type not known\"."
+                ));
+            }
+        }
+        Err(error) => warnings.push(format!(
+            "Target types could not be fetched ({error}); {} row group(s) are listed under \"type not known\" rather than assumed to be proteins.",
+            missing.len()
+        )),
+    }
+    kinds
+}
+
+/// Ask ChEMBL how firmly the assays behind `rows` are tied to their target,
+/// and record it on those rows.
+///
+/// Only the rows named are looked up, since a compound can have thousands;
+/// answers are cached, so a second run with the flag asks for nothing. Rows
+/// whose lowest known score is below `minimum` are removed, and counted in a
+/// note; a row whose score is unknown is kept and said to be unknown.
+pub fn add_assay_confidence(
+    report: &mut Report,
+    rows: &[usize],
+    minimum: Option<i64>,
+    client: Option<&mut ChemblClient>,
+    cache: Option<&mut Cache>,
+    mut progress: impl FnMut(&str),
+) {
+    let mut wanted: Vec<String> = rows
+        .iter()
+        .filter_map(|&row| report.analysis.groups.get(row))
+        .flat_map(|group| group.assay_ids.iter().cloned())
+        .collect();
+    wanted.sort();
+    wanted.dedup();
+    if wanted.is_empty() {
+        return;
+    }
+
+    let mut known: Vec<AssayInfo> = Vec::new();
+    let mut cache = cache;
+    if let Some(cache) = cache.as_deref() {
+        match cache.get_assays(&wanted) {
+            Ok(found) => known = found,
+            Err(error) => report
+                .warnings
+                .push(format!("Cached assay confidence unreadable: {error}")),
+        }
+    }
+    let missing: Vec<String> = wanted
+        .iter()
+        .filter(|id| !known.iter().any(|assay| &&assay.assay_chembl_id == id))
+        .cloned()
+        .collect();
+
+    if !missing.is_empty() {
+        match client {
+            Some(client) => {
+                progress(&format!(
+                    "Looking up ChEMBL's confidence for {} assay(s)...",
+                    missing.len()
+                ));
+                match client.assays(&missing) {
+                    Ok(found) => {
+                        if let Some(cache) = cache.as_mut()
+                            && let Err(error) = cache.put_assays(&found)
+                        {
+                            report
+                                .warnings
+                                .push(format!("Assay confidence was not cached: {error}"));
+                        }
+                        known.extend(found);
+                    }
+                    Err(error) => report.warnings.push(format!(
+                        "ChEMBL's assay confidence could not be fetched ({error}); it is reported as not known."
+                    )),
+                }
+            }
+            None => report.warnings.push(
+                "ChEMBL's assay confidence is not cached and cannot be fetched offline; it is reported as not known."
+                    .to_string(),
+            ),
+        }
+    }
+
+    let score = |id: &String| -> Option<i64> {
+        known
+            .iter()
+            .find(|assay| &assay.assay_chembl_id == id)
+            .and_then(|assay| assay.confidence_score)
+    };
+    for &row in rows {
+        let Some(group) = report.analysis.groups.get_mut(row) else {
+            continue;
+        };
+        let scores: Vec<i64> = group.assay_ids.iter().filter_map(score).collect();
+        let unknown = group.assay_ids.len() - scores.len();
+        let mut summary = ConfidenceSummary::from_scores(&scores, unknown);
+        summary.lowest_description = summary.lowest.and_then(|lowest| {
+            known
+                .iter()
+                .find(|assay| assay.confidence_score == Some(lowest))
+                .and_then(|assay| assay.confidence_description.clone())
+        });
+        group.confidence = Some(summary);
+    }
+
+    if let Some(minimum) = minimum {
+        let before = report.analysis.groups.len();
+        report.analysis.groups.retain(|group| {
+            group
+                .confidence
+                .as_ref()
+                .and_then(|confidence| confidence.lowest)
+                // An unknown score is not a low score: the row stays.
+                .is_none_or(|lowest| lowest >= minimum)
+        });
+        let hidden = before - report.analysis.groups.len();
+        if hidden > 0 {
+            report.analysis.notes.push(format!(
+                "{hidden} row(s) are hidden because ChEMBL's lowest assay confidence for them is below {minimum} (--assay-confidence)."
+            ));
+        }
+    }
 }
 
 /// The records of a cached fetch, what it retrieved, and where it is from.
@@ -956,6 +1172,10 @@ pub fn skip_reason_label(reason: SkipReason) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    fn kinds() -> crate::analysis::TargetKinds {
+        crate::analysis::TargetKinds::default()
+    }
+
     use super::*;
     use chembl_api::{AssayType, CompoundProperties, Relation, TargetRef};
 
@@ -1164,13 +1384,15 @@ mod tests {
             ..Filters::default()
         };
         assert_eq!(
-            analyse(&loaded.records, "CHEMBL941", &Filters::default())
+            analyse(&loaded.records, "CHEMBL941", &kinds(), &Filters::default())
                 .counts
                 .kept,
             2
         );
         assert_eq!(
-            analyse(&loaded.records, "CHEMBL941", &dropped).counts.kept,
+            analyse(&loaded.records, "CHEMBL941", &kinds(), &dropped)
+                .counts
+                .kept,
             1
         );
         assert_eq!(loaded.into_report(&dropped).analysis.counts.kept, 1);

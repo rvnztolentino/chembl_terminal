@@ -8,7 +8,7 @@ pub mod json;
 pub mod text;
 pub mod tui;
 
-use crate::analysis::GroupKey;
+use crate::analysis::{ActivityGroup, GroupKey, Section};
 use crate::util::truncate_middle;
 use chembl_api::ActivityRecord;
 
@@ -40,6 +40,23 @@ pub(crate) fn target_label(key: &GroupKey, width: usize) -> String {
         return truncate_middle(&format!("{name}{suffix}"), width);
     }
     format!("{}{suffix}", truncate_middle(name, room))
+}
+
+/// The rows a renderer shows, in table order: at most `limit` from each
+/// section, since the sections are read separately.
+pub fn shown_rows(groups: &[ActivityGroup], limit: usize) -> Vec<usize> {
+    let per_section = limit.max(1);
+    Section::ALL
+        .iter()
+        .flat_map(|section| {
+            groups
+                .iter()
+                .enumerate()
+                .filter(move |(_, group)| group.section == *section)
+                .map(|(row, _)| row)
+                .take(per_section)
+        })
+        .collect()
 }
 
 /// Rendering choices that do not change the numbers.

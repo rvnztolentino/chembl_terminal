@@ -10,7 +10,9 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table};
 
 use super::state::{Explorer, FilterItem, Screen};
-use crate::analysis::{ActivityGroup, CensoredPolicy, GroupRecord, POTENTIAL_DUPLICATE, Scale};
+use crate::analysis::{
+    ActivityGroup, CensoredPolicy, GroupRecord, POTENTIAL_DUPLICATE, Scale, Section,
+};
 use crate::app::TargetProteinInfo;
 use crate::protein::{Substitution, short_description, split_variant};
 use crate::ui::text::flags;
@@ -275,6 +277,8 @@ fn warning_lines(explorer: &Explorer, width: usize, room: usize) -> Vec<Line<'st
 /// The text of one results row, before it is fitted to the screen.
 struct GroupCells {
     organism: String,
+    /// What ChEMBL calls the target, in a few characters.
+    target_kind: String,
     kind: String,
     unit: String,
     n: String,
@@ -303,6 +307,7 @@ impl GroupCells {
         };
         Self {
             organism: group.key.target.organism_label().to_string(),
+            target_kind: group.target_kind.short().to_string(),
             kind: canonical_activity_type(&group.key.standard_type),
             unit: group.key.units.as_deref().unwrap_or("none").to_string(),
             n,
@@ -342,6 +347,14 @@ fn draw_groups(frame: &mut Frame, area: Rect, explorer: &mut Explorer) {
 
     let wide = inner.width >= WIDE;
     // Numbers are never cut short; the names give way instead.
+    // The kind only earns a column in a wide window; the selected row and
+    // the help name it whatever the width, and the sections are ordered by
+    // it either way.
+    let target_kind = if wide {
+        widest(&cells, "KIND", 6, |c| &c.target_kind)
+    } else {
+        0
+    };
     let kind = widest(&cells, "TYPE", 8, |c| &c.kind);
     let unit = widest(&cells, "UNIT", if wide { 14 } else { 7 }, |c| &c.unit);
     let n = widest(&cells, "N", usize::MAX, |c| &c.n);
@@ -357,9 +370,9 @@ fn draw_groups(frame: &mut Frame, area: Rect, explorer: &mut Explorer) {
     // The selected row spells out whatever was shortened.
     let mut numbers = kind + unit + n + median + iqr + 5;
     if wide {
-        numbers += range;
+        numbers += range + target_kind + 1;
     }
-    let gaps = if wide { 9 } else { 8 };
+    let gaps = if wide { 10 } else { 8 };
     let spare = usize::from(inner.width).saturating_sub(2 + gaps + numbers);
     while organism + flag + 10 > spare && organism > 8 {
         organism -= 1;
@@ -369,7 +382,11 @@ fn draw_groups(frame: &mut Frame, area: Rect, explorer: &mut Explorer) {
     }
     let target = spare.saturating_sub(organism + flag);
 
-    let mut fixed = vec![organism, 5, kind, unit, n, median, iqr];
+    let mut fixed = vec![organism];
+    if wide {
+        fixed.push(target_kind);
+    }
+    fixed.extend([5, kind, unit, n, median, iqr]);
     if wide {
         fixed.push(range);
     }
@@ -378,16 +395,18 @@ fn draw_groups(frame: &mut Frame, area: Rect, explorer: &mut Explorer) {
     let mut widths = vec![Constraint::Length(target as u16)];
     widths.extend(fixed.iter().map(|&w| Constraint::Length(w as u16)));
 
-    let mut titles = vec![
-        Cell::from("TARGET"),
-        Cell::from("ORGANISM"),
+    let mut titles = vec![Cell::from("TARGET"), Cell::from("ORGANISM")];
+    if wide {
+        titles.push(Cell::from("KIND"));
+    }
+    titles.extend([
         Cell::from("ASSAY"),
         Cell::from("TYPE"),
         Cell::from("UNIT"),
         right("N"),
         right("MEDIAN"),
         right("IQR"),
-    ];
+    ]);
     if wide {
         titles.push(right("RANGE"));
     }
@@ -397,13 +416,18 @@ fn draw_groups(frame: &mut Frame, area: Rect, explorer: &mut Explorer) {
         let mut row = vec![
             Cell::from(target_label(&group.key, target)),
             Cell::from(truncate(&c.organism, organism)),
+        ];
+        if wide {
+            row.push(Cell::from(truncate(&c.target_kind, target_kind)));
+        }
+        row.extend([
             Cell::from(group.key.assay_type.code().to_string()),
             Cell::from(truncate(&c.kind, kind)),
             Cell::from(truncate(&c.unit, unit)),
             right(&c.n),
             right(&c.median),
             right(&c.iqr),
-        ];
+        ]);
         if wide {
             row.push(right(&c.range));
         }
@@ -429,9 +453,10 @@ fn draw_selected(frame: &mut Frame, area: Rect, explorer: &Explorer) {
         Some(group) => {
             let target = &group.key.target;
             let rest = format!(
-                " · {} · {} · assay {}",
+                " · {} · {} · {} · assay {}",
                 target.chembl_id,
                 target.organism_label(),
+                group.target_kind.label(),
                 group.key.assay_type
             );
             let room = width.saturating_sub(rest.chars().count()).max(10);
@@ -480,6 +505,27 @@ fn caveats(group: &ActivityGroup) -> String {
         _ => {}
     }
     parts.extend(group.missing_note());
+    if group.section != Section::Proteins {
+        parts.push(group.section.describe().to_string());
+    }
+    if group.median_is_from_a_minority() {
+        parts.push(
+            "the median is from the measurable minority of these records, so it reads more potent than the row"
+                .to_string(),
+        );
+    }
+    if group.is_too_wide() {
+        parts.push(
+            "too widely spread for a median: usually pooled assay formats or conditions"
+                .to_string(),
+        );
+    }
+    if let Some(pchembl) = group.median_pchembl {
+        parts.push(format!(
+            "median pChEMBL {pchembl:.2} from {} ChEMBL value(s)",
+            group.n_pchembl
+        ));
+    }
     if group.key.is_unspecified_mutant() {
         parts.push("ChEMBL does not say which mutant, so these may differ".to_string());
     }
@@ -507,8 +553,9 @@ fn draw_details(frame: &mut Frame, area: Rect, explorer: &mut Explorer) {
     .map(|line| Line::from(line).bold())
     .collect();
     header.push(Line::from(format!(
-        "{} · assay {}",
+        "{} · {} · assay {}",
         target.organism_label(),
+        group.target_kind.label(),
         group.key.assay_type
     )));
     header.push(Line::from(summary_sentence(group)));
@@ -1108,6 +1155,17 @@ const HELP: &[&str] = &[
     "?                 open or close this help",
     "q                 quit",
     "",
+    "# Sections",
+    "Rows are ordered by what ChEMBL calls the target, shown in the KIND column.",
+    "prot single protein, cplx protein complex: potency at the named protein.",
+    "chim chimeric protein, such as Bcr/Abl: potency at the fusion, not at either protein alone.",
+    "fam protein family: the record does not say which member was measured.",
+    "cell org tiss: a cell or organism readout, not a potency at a target. It depends on uptake,",
+    "efflux, growth and anything else the cell does.",
+    "unchk admet nonmol: ChEMBL has not tied these records to a molecular target.",
+    "? the type was not looked up or ChEMBL reported none, so the kind of evidence is unknown.",
+    "A target's rows stay together, with Ki and Kd before IC50 and EC50.",
+    "",
     "# Reading a row",
     "Each row is one target, assay type, measurement type and unit. These are never mixed.",
     "Mutant forms have their own rows, named in brackets: Tyrosine-protein kinase ABL1 (T315I).",
@@ -1119,6 +1177,14 @@ const HELP: &[&str] = &[
     "Potency and similar), where halfway between 1 and 10000 is 100. Rows with a zero or",
     "negative value, and all other types, use a linear scale.",
     "Assay types: B binding, F functional, A ADMET, T toxicity, P physicochemical, U unassigned.",
+    "IC50 and EC50 depend on the assay's own conditions: for a kinase on the ATP concentration",
+    "(Cheng-Prusoff), for cells on seeding density and incubation time. Numbers from different",
+    "papers are therefore not directly comparable. Ki and Kd do not depend on them.",
+    "Km is a substrate constant, not inhibitor potency, and is never ranked with Ki.",
+    "A row ChEMBL gives a pChEMBL value for shows its median pChEMBL in the selected-row line,",
+    "as ChEMBL gives it; it is never computed here.",
+    "ChEMBL's assay confidence score is a flag of the plain command,",
+    "--assay-confidence, and is not fetched here.",
     "",
     "# The protein screen",
     "Press p on a row to see the protein ChEMBL names for that target.",
@@ -1137,6 +1203,11 @@ const HELP: &[&str] = &[
     "!n   records with a ChEMBL data-validity warning (left out unless you include them)",
     "×n   potential duplicates (left out unless you include them)",
     "&n   records measured on another form of the compound, such as a salt",
+    "¬n   records ChEMBL reports as inactive at the concentration tested (a result, not a gap)",
+    "½    the median rests on fewer than half of the row's records, so it is biased towards",
+    "     potency: read it with the > and ¬ counts",
+    "↔    the values span more than 100-fold, or an IQR of more than ten-fold, which usually",
+    "     means pooled assay formats or conditions: too wide for a median to stand for them",
 ];
 
 fn draw_help(frame: &mut Frame, area: Rect, explorer: &mut Explorer) {

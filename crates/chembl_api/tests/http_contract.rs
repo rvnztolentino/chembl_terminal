@@ -3,11 +3,12 @@
 
 mod support;
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chembl_api::{ActivityQuery, ApiError, ChemblClient, ClientConfig};
 use support::{
-    Reply, TestServer, activity_as, activity_page, filtering_reply, fixture,
+    Reply, SeenRequest, TestServer, activity_as, activity_page, filtering_reply, fixture,
     fixture_activity_count, fixture_reply, numbered_activities, query_number,
 };
 
@@ -716,4 +717,218 @@ fn a_compound_name_cannot_be_smuggled_into_the_url_path() {
         .expect_err("must refuse");
     assert!(matches!(error, ApiError::InvalidChemblId(_)), "{error}");
     assert_eq!(server.request_count(), 0, "nothing may be sent");
+}
+
+/// The IDs one request asked for, in order.
+fn asked_ids(request: &SeenRequest, field: &str) -> Vec<String> {
+    let prefix = format!("{field}__in=");
+    request
+        .target
+        .split(['?', '&'])
+        .find_map(|part| part.strip_prefix(prefix.as_str()))
+        .map(|ids| {
+            ids.split("%2C")
+                .map(|id| id.to_string())
+                .collect::<Vec<String>>()
+        })
+        .unwrap_or_default()
+}
+
+fn target_ids(count: usize) -> Vec<String> {
+    (1..=count).map(|n| format!("CHEMBL{n}")).collect()
+}
+
+/// Answers a batched target request with one target per ID asked for.
+fn target_batch_server() -> TestServer {
+    TestServer::start(|target, _| {
+        if !target.contains("/target.json") {
+            return Reply::status(404, "{}");
+        }
+        let ids: Vec<String> = target
+            .split(['?', '&'])
+            .find_map(|part| part.strip_prefix("target_chembl_id__in="))
+            .map(|ids| ids.split("%2C").map(str::to_string).collect())
+            .unwrap_or_default();
+        let targets: Vec<serde_json::Value> = ids
+            .iter()
+            .map(|id| {
+                serde_json::json!({
+                    "target_chembl_id": id,
+                    "pref_name": format!("Target {id}"),
+                    "organism": "Homo sapiens",
+                    "target_type": "SINGLE PROTEIN",
+                })
+            })
+            .collect();
+        Reply::json(serde_json::json!({ "targets": targets }).to_string())
+    })
+}
+
+#[test]
+fn targets_are_fetched_in_batches_and_only_the_needed_fields() {
+    let server = target_batch_server();
+    let mut client = fast_client(server.base_url());
+    let ids = target_ids(450);
+
+    let found = client.targets(&ids).expect("targets");
+    assert_eq!(found.len(), 450, "every ID comes back once");
+    let names: Vec<&str> = found.iter().map(|t| t.target.chembl_id.as_str()).collect();
+    assert_eq!(names[0], "CHEMBL1");
+    assert_eq!(found[0].target_type.as_deref(), Some("SINGLE PROTEIN"));
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3, "450 IDs in batches of 200");
+    let sizes: Vec<usize> = requests
+        .iter()
+        .map(|r| asked_ids(r, "target_chembl_id").len())
+        .collect();
+    assert_eq!(sizes, [200, 200, 50]);
+    for request in &requests {
+        assert!(
+            request
+                .target
+                .contains("only=target_chembl_id%2Cpref_name%2Corganism%2Ctarget_type")
+        );
+        assert!(request.target.contains("limit=200"), "{}", request.target);
+    }
+    // Every ID was asked about exactly once.
+    let mut asked: Vec<String> = requests
+        .iter()
+        .flat_map(|r| asked_ids(r, "target_chembl_id"))
+        .collect();
+    asked.sort();
+    asked.dedup();
+    assert_eq!(asked.len(), 450);
+}
+
+#[test]
+fn a_slow_batch_is_asked_for_again_in_halves() {
+    let state = Arc::new(Mutex::new(0usize));
+    let seen = Arc::clone(&state);
+    let server = TestServer::start(move |target, _| {
+        let ids: Vec<&str> = target
+            .split(['?', '&'])
+            .find_map(|part| part.strip_prefix("target_chembl_id__in="))
+            .map(|ids| ids.split("%2C").collect())
+            .unwrap_or_default();
+        // The first full-size batch times out; the halves succeed.
+        if ids.len() > 100 {
+            *seen.lock().expect("lock") += 1;
+            return Reply::status(504, "<html>504</html>");
+        }
+        let targets: Vec<serde_json::Value> = ids
+            .iter()
+            .map(|id| serde_json::json!({ "target_chembl_id": id, "target_type": "CELL-LINE" }))
+            .collect();
+        Reply::json(serde_json::json!({ "targets": targets }).to_string())
+    });
+    let mut client = client_with_retries(server.base_url(), 0);
+
+    let found = client.targets(&target_ids(200)).expect("the halves answer");
+    assert_eq!(found.len(), 200, "nothing is lost when the batch shrinks");
+    assert_eq!(
+        *state.lock().expect("lock"),
+        1,
+        "the big batch is not retried"
+    );
+    assert_eq!(server.request_count(), 3, "one failure, then two halves");
+}
+
+#[test]
+fn a_batch_that_stays_slow_fails_with_the_api_error() {
+    let server = TestServer::start(|_, _| Reply::status(504, "<html>504</html>"));
+    let mut client = client_with_retries(server.base_url(), 0);
+    let error = client.targets(&target_ids(8)).expect_err("gives up");
+    // Shrunk to one ID a request, where the usual retry rules take over.
+    assert!(
+        matches!(error, ApiError::RetriesExhausted { status: 504, .. }),
+        "{error:?}"
+    );
+    let last = server.requests().pop().expect("a request");
+    assert_eq!(
+        asked_ids(&last, "target_chembl_id").len(),
+        1,
+        "{}",
+        last.target
+    );
+}
+
+#[test]
+fn a_target_chembl_does_not_know_is_simply_absent() {
+    let server = TestServer::start(|_, _| Reply::json(r#"{"targets": []}"#));
+    let mut client = fast_client(server.base_url());
+    assert!(
+        client
+            .targets(&["CHEMBL9999999".to_string()])
+            .expect("no error")
+            .is_empty()
+    );
+    assert_eq!(client.targets(&[]).expect("nothing to ask").len(), 0);
+    assert_eq!(server.request_count(), 1, "an empty list costs no request");
+}
+
+#[test]
+fn the_saved_target_and_assay_batches_parse() {
+    let server = TestServer::start(|target, _| {
+        Reply::json(fixture(if target.contains("/assay.json") {
+            "assay_batch.json"
+        } else {
+            "target_batch.json"
+        }))
+    });
+    let mut client = fast_client(server.base_url());
+
+    let targets = client
+        .targets(&["CHEMBL1862".to_string()])
+        .expect("targets");
+    let kind = |id: &str| -> Option<String> {
+        targets
+            .iter()
+            .find(|t| t.target.chembl_id == id)
+            .and_then(|t| t.target_type.clone())
+    };
+    assert_eq!(kind("CHEMBL1862").as_deref(), Some("SINGLE PROTEIN"));
+    assert_eq!(kind("CHEMBL385").as_deref(), Some("CELL-LINE"));
+    assert_eq!(kind("CHEMBL2096618").as_deref(), Some("CHIMERIC PROTEIN"));
+    assert_eq!(kind("CHEMBL2111414").as_deref(), Some("PROTEIN FAMILY"));
+    assert_eq!(kind("CHEMBL3879801").as_deref(), Some("NON-MOLECULAR"));
+    assert_eq!(kind("CHEMBL612545").as_deref(), Some("UNCHECKED"));
+    // ChEMBL sends no organism for a non-molecular target.
+    let non_molecular = targets
+        .iter()
+        .find(|t| t.target.chembl_id == "CHEMBL3879801")
+        .expect("it is there");
+    assert_eq!(non_molecular.target.organism, None);
+
+    let assays = client
+        .assays(&["CHEMBL846551".to_string()])
+        .expect("assays");
+    let assay = assays
+        .iter()
+        .find(|a| a.assay_chembl_id == "CHEMBL846551")
+        .expect("it is there");
+    assert_eq!(assay.confidence_score, Some(4));
+    assert_eq!(
+        assay.confidence_description.as_deref(),
+        Some("Multiple homologous protein targets may be assigned")
+    );
+    assert_eq!(assay.bao_label.as_deref(), Some("protein format"));
+    let cells = assays
+        .iter()
+        .find(|a| a.assay_chembl_id == "CHEMBL1022427")
+        .expect("it is there");
+    assert_eq!(cells.confidence_score, Some(1));
+
+    let assay_request = server
+        .requests()
+        .into_iter()
+        .find(|r| r.target.contains("/assay.json"))
+        .expect("an assay request");
+    assert!(
+        assay_request.target.contains(
+            "only=assay_chembl_id%2Cconfidence_score%2Cconfidence_description%2Cbao_label"
+        ),
+        "{}",
+        assay_request.target
+    );
 }

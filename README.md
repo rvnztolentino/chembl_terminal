@@ -52,16 +52,26 @@ residues marked. To try it, open `chembl tui imatinib`, type `/t315i`, press
 
 ## Reading results
 
+- Rows are split into sections by what ChEMBL calls the target: single proteins
+  and complexes, then chimeric proteins, families, cells and organisms, then
+  unchecked and non-molecular. Only the first two are a potency at a named
+  protein; a cell row is a phenotypic readout. `--limit` applies per section.
 - Ki, Kd, IC50 and EC50 are never mixed, nor are assay types, units or mutants.
-- Every median is a summary, shown with its sample size and spread.
-- Concentrations use a log-scale median: 1 and 10,000 nM give 100. Everything
-  else uses a linear scale.
-- Bounds (`>` or `<`) and missing values are counted, never averaged or
-  estimated.
-- Potential duplicates and records ChEMBL flags are left out of medians. Add
-  them with `--include-duplicates` and `--include-flagged`.
-- Salts are pooled with the compound and counted in each row (`&n`).
-- `--show-records` lists the measurements behind each row.
+  A target's rows stay together, Ki and Kd first.
+- IC50 and EC50 depend on assay conditions (ATP concentration, cell seeding,
+  incubation time); Ki and Kd do not. Km is a substrate constant.
+- Every median is a summary, with its sample size and spread. Concentrations use
+  a log-scale median: 1 and 10,000 nM give 100.
+- Bounds (`>`), missing values and inactive results (`¬n`) are counted, never
+  averaged or estimated.
+- `½` marks a median resting on fewer than half of the row's records. It reads
+  more potent than the row. `↔` marks values spanning over 100-fold.
+- pCHEMBL is ChEMBL's own value, never computed here.
+- Duplicates and flagged records are left out of medians
+  (`--include-duplicates`, `--include-flagged`). Salts are pooled, counted `&n`.
+- `--show-records` lists the measurements. `--assay-confidence` adds a CONF
+  column, ChEMBL's assay confidence (0 to 9) for the rows shown; `=7` hides
+  those below 7.
 
 ## Development
 

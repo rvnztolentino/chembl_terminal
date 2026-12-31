@@ -14,12 +14,13 @@ use thiserror::Error;
 use crate::uniprot::ProteinEntry;
 use crate::util::now_unix;
 use chembl_api::{
-    ActivityQuery, ActivityRecord, AssayType, Compound, CompoundProperties, DEFAULT_BASE_URL,
-    Relation, TargetDetail, TargetProtein, TargetRef, canonical_standard_type,
+    ActivityQuery, ActivityRecord, AssayInfo, AssayType, Compound, CompoundProperties,
+    DEFAULT_BASE_URL, Relation, TargetDetail, TargetProtein, TargetRef, TargetSummary,
+    canonical_standard_type,
 };
 
 /// Bumped whenever the table layout changes; an older file is rebuilt.
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 #[derive(Debug, Error)]
 pub enum CacheError {
@@ -154,7 +155,8 @@ impl Cache {
                  DROP TABLE IF EXISTS compound_alias;
                  DROP TABLE IF EXISTS target_detail;
                  DROP TABLE IF EXISTS target_protein;
-                 DROP TABLE IF EXISTS protein;",
+                 DROP TABLE IF EXISTS protein;
+                 DROP TABLE IF EXISTS assay;",
             )?;
         }
 
@@ -221,6 +223,10 @@ impl Cache {
                  pref_name        TEXT,
                  organism         TEXT,
                  target_type      TEXT,
+                 -- 0 for a row from the bulk type lookup, which does not ask
+                 -- for target_components, so the protein screen knows it
+                 -- still has to fetch them.
+                 components_known INTEGER NOT NULL DEFAULT 0,
                  fetched_at       INTEGER NOT NULL
              );
              CREATE TABLE IF NOT EXISTS target_protein (
@@ -230,6 +236,13 @@ impl Cache {
                  relationship     TEXT,
                  ordinal          INTEGER NOT NULL,
                  PRIMARY KEY (target_chembl_id, accession)
+             );
+             CREATE TABLE IF NOT EXISTS assay (
+                 assay_chembl_id        TEXT PRIMARY KEY,
+                 confidence_score       INTEGER,
+                 confidence_description TEXT,
+                 bao_label              TEXT,
+                 fetched_at             INTEGER NOT NULL
              );
              CREATE TABLE IF NOT EXISTS protein (
                  accession       TEXT PRIMARY KEY,
@@ -360,6 +373,113 @@ impl Cache {
         let mut found = Vec::with_capacity(ids.len());
         for id in ids {
             found.extend(self.get_compound(&id)?);
+        }
+        Ok(found)
+    }
+
+    /// Store what the bulk lookup says about several targets: the type, but
+    /// not the proteins behind them.
+    ///
+    /// A row already holding the proteins keeps them, so this never costs the
+    /// protein screen a second fetch.
+    pub fn put_target_types(&mut self, targets: &[TargetSummary]) -> Result<(), CacheError> {
+        let fetched_at = now_unix();
+        let tx: Transaction<'_> = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO target_detail
+                     (target_chembl_id, pref_name, organism, target_type, components_known,
+                      fetched_at)
+                 VALUES (?1, ?2, ?3, ?4, 0, ?5)
+                 ON CONFLICT(target_chembl_id) DO UPDATE SET
+                     pref_name = excluded.pref_name,
+                     organism = excluded.organism,
+                     target_type = excluded.target_type,
+                     fetched_at = excluded.fetched_at",
+            )?;
+            for summary in targets {
+                stmt.execute(params![
+                    summary.target.chembl_id,
+                    summary.target.pref_name,
+                    summary.target.organism,
+                    summary.target_type,
+                    fetched_at,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// ChEMBL's `target_type` for each of `chembl_ids` the cache holds.
+    ///
+    /// A target's type does not change the way a measurement count does, so
+    /// this ignores the cache age: once fetched, it is reused.
+    pub fn get_target_types(
+        &self,
+        chembl_ids: &[String],
+    ) -> Result<Vec<(String, Option<String>)>, CacheError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT target_type FROM target_detail WHERE target_chembl_id = ?1")?;
+        let mut found = Vec::new();
+        for id in chembl_ids {
+            let kind = stmt
+                .query_row(params![id], |row| row.get::<_, Option<String>>(0))
+                .optional()?;
+            if let Some(kind) = kind {
+                found.push((id.clone(), kind));
+            }
+        }
+        Ok(found)
+    }
+
+    // -------------------------------------------------------------------- assays
+
+    pub fn put_assays(&mut self, assays: &[AssayInfo]) -> Result<(), CacheError> {
+        let fetched_at = now_unix();
+        let tx: Transaction<'_> = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO assay
+                     (assay_chembl_id, confidence_score, confidence_description, bao_label,
+                      fetched_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for assay in assays {
+                stmt.execute(params![
+                    assay.assay_chembl_id,
+                    assay.confidence_score,
+                    assay.confidence_description,
+                    assay.bao_label,
+                    fetched_at,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// What the cache holds about these assays. Like the target types, an
+    /// assay's confidence score is not refetched once known.
+    pub fn get_assays(&self, chembl_ids: &[String]) -> Result<Vec<AssayInfo>, CacheError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT assay_chembl_id, confidence_score, confidence_description, bao_label
+             FROM assay WHERE assay_chembl_id = ?1",
+        )?;
+        let mut found = Vec::new();
+        for id in chembl_ids {
+            let assay = stmt
+                .query_row(params![id], |row| {
+                    Ok(AssayInfo::new(
+                        row.get::<_, String>(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                    ))
+                })
+                .optional()?;
+            found.extend(assay);
         }
         Ok(found)
     }
@@ -590,12 +710,14 @@ impl Cache {
         {
             tx.execute(
                 "INSERT INTO target_detail
-                     (target_chembl_id, pref_name, organism, target_type, fetched_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
+                     (target_chembl_id, pref_name, organism, target_type, components_known,
+                      fetched_at)
+                 VALUES (?1, ?2, ?3, ?4, 1, ?5)
                  ON CONFLICT(target_chembl_id) DO UPDATE SET
                      pref_name = excluded.pref_name,
                      organism = excluded.organism,
                      target_type = excluded.target_type,
+                     components_known = 1,
                      fetched_at = excluded.fetched_at",
                 params![
                     detail.target.chembl_id,
@@ -639,7 +761,8 @@ impl Cache {
             .conn
             .query_row(
                 "SELECT pref_name, organism, target_type, fetched_at
-                 FROM target_detail WHERE target_chembl_id = ?1",
+                 FROM target_detail
+                 WHERE target_chembl_id = ?1 AND components_known = 1",
                 params![target_chembl_id],
                 |row| {
                     Ok((

@@ -1,0 +1,1139 @@
+{
+    "page_meta": {
+        "limit": 200,
+        "next": null,
+        "offset": 0,
+        "previous": null,
+        "total_count": 188
+    },
+    "targets": [
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Tyrosine-protein kinase ABL1",
+            "target_chembl_id": "CHEMBL1862",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Epidermal growth factor receptor",
+            "target_chembl_id": "CHEMBL203",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Carbonic anhydrase 2",
+            "target_chembl_id": "CHEMBL205",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Insulin receptor",
+            "target_chembl_id": "CHEMBL1981",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Receptor tyrosine-protein kinase erbB-2",
+            "target_chembl_id": "CHEMBL1824",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Platelet-derived growth factor receptor beta",
+            "target_chembl_id": "CHEMBL1913",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Mast/stem cell growth factor receptor Kit",
+            "target_chembl_id": "CHEMBL1936",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Death-associated protein kinase 3",
+            "target_chembl_id": "CHEMBL2468",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Mitogen-activated protein kinase 11",
+            "target_chembl_id": "CHEMBL3961",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Carbonic anhydrase 3",
+            "target_chembl_id": "CHEMBL2885",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Tyrosine-protein kinase Lck",
+            "target_chembl_id": "CHEMBL258",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Carbonic anhydrase 6",
+            "target_chembl_id": "CHEMBL3025",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Mitogen-activated protein kinase 14",
+            "target_chembl_id": "CHEMBL260",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Carbonic anhydrase 1",
+            "target_chembl_id": "CHEMBL261",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "cAMP-dependent protein kinase catalytic subunit beta",
+            "target_chembl_id": "CHEMBL2918",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Casein kinase I isoform gamma-1",
+            "target_chembl_id": "CHEMBL2426",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Fibroblast growth factor receptor 2",
+            "target_chembl_id": "CHEMBL4142",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Fibroblast growth factor receptor 1",
+            "target_chembl_id": "CHEMBL3650",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Casein kinase I isoform delta",
+            "target_chembl_id": "CHEMBL2828",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Calcium/calmodulin-dependent protein kinase type II subunit beta",
+            "target_chembl_id": "CHEMBL4121",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Proto-oncogene tyrosine-protein kinase Src",
+            "target_chembl_id": "CHEMBL267",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "3-phosphoinositide-dependent protein kinase 1",
+            "target_chembl_id": "CHEMBL2534",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Death-associated protein kinase 2",
+            "target_chembl_id": "CHEMBL3123",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Serine/threonine-protein kinase pim-1",
+            "target_chembl_id": "CHEMBL2147",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Tyrosine-protein kinase CSK",
+            "target_chembl_id": "CHEMBL2634",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Ribosomal protein S6 kinase alpha-5",
+            "target_chembl_id": "CHEMBL4237",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Tyrosine-protein kinase SYK",
+            "target_chembl_id": "CHEMBL2599",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Tyrosine-protein kinase JAK1",
+            "target_chembl_id": "CHEMBL2835",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Tyrosine-protein kinase JAK2",
+            "target_chembl_id": "CHEMBL2971",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Ribosomal protein S6 kinase alpha-6",
+            "target_chembl_id": "CHEMBL4924",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Casein kinase I isoform epsilon",
+            "target_chembl_id": "CHEMBL4937",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Calcium/calmodulin-dependent protein kinase type 1",
+            "target_chembl_id": "CHEMBL2493",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Vascular endothelial growth factor receptor 2",
+            "target_chembl_id": "CHEMBL279",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Mus musculus",
+            "pref_name": "Carbonic anhydrase 13",
+            "target_chembl_id": "CHEMBL2186",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Carbonic anhydrase 5B, mitochondrial",
+            "target_chembl_id": "CHEMBL3969",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Carbonic anhydrase 5A, mitochondrial",
+            "target_chembl_id": "CHEMBL4789",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Carbonic anhydrase 7",
+            "target_chembl_id": "CHEMBL2326",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Carbonic anhydrase 14",
+            "target_chembl_id": "CHEMBL3510",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Tyrosine-protein kinase ABL2",
+            "target_chembl_id": "CHEMBL4014",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Focal adhesion kinase 1",
+            "target_chembl_id": "CHEMBL2695",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Protein deacetylase HDAC6",
+            "target_chembl_id": "CHEMBL1865",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Phosphorylase b kinase gamma catalytic chain, skeletal muscle/heart isoform",
+            "target_chembl_id": "CHEMBL4004",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "5'-AMP-activated protein kinase catalytic subunit alpha-1",
+            "target_chembl_id": "CHEMBL4045",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "ATP-dependent translocase ABCB1",
+            "target_chembl_id": "CHEMBL4302",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Mitogen-activated protein kinase 9",
+            "target_chembl_id": "CHEMBL4179",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Mitogen-activated protein kinase 10",
+            "target_chembl_id": "CHEMBL2637",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Calcium/calmodulin-dependent protein kinase type II subunit delta",
+            "target_chembl_id": "CHEMBL2801",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Casein kinase I isoform gamma-2",
+            "target_chembl_id": "CHEMBL2543",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Protein kinase C alpha type",
+            "target_chembl_id": "CHEMBL299",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Cyclin-dependent kinase 2",
+            "target_chembl_id": "CHEMBL301",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Vascular endothelial growth factor receptor 3",
+            "target_chembl_id": "CHEMBL1955",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Tyrosine-protein kinase Fyn",
+            "target_chembl_id": "CHEMBL1841",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Tyrosine-protein kinase HCK",
+            "target_chembl_id": "CHEMBL3234",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Tyrosine-protein kinase Lyn",
+            "target_chembl_id": "CHEMBL3905",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Ribosomal protein S6 kinase alpha-2",
+            "target_chembl_id": "CHEMBL3906",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "High affinity nerve growth factor receptor",
+            "target_chembl_id": "CHEMBL2815",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Serine/threonine-protein kinase PAK 3",
+            "target_chembl_id": "CHEMBL2999",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Fibroblast growth factor receptor 3",
+            "target_chembl_id": "CHEMBL2742",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Myosin light chain kinase 2, skeletal/cardiac muscle",
+            "target_chembl_id": "CHEMBL2777",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Carbonic anhydrase 12",
+            "target_chembl_id": "CHEMBL3242",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Tyrosine-protein kinase ZAP-70",
+            "target_chembl_id": "CHEMBL2803",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Protein kinase C delta type",
+            "target_chembl_id": "CHEMBL2996",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Mitogen-activated protein kinase 8",
+            "target_chembl_id": "CHEMBL2276",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Calcium/calmodulin-dependent protein kinase type II subunit alpha",
+            "target_chembl_id": "CHEMBL4147",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Platelet-derived growth factor receptor alpha",
+            "target_chembl_id": "CHEMBL2007",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Receptor-type tyrosine-protein kinase FLT3",
+            "target_chembl_id": "CHEMBL1974",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Histone deacetylase 1",
+            "target_chembl_id": "CHEMBL325",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Ribosomal protein S6 kinase alpha-3",
+            "target_chembl_id": "CHEMBL2345",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Phosphorylase b kinase gamma catalytic chain, liver/testis isoform",
+            "target_chembl_id": "CHEMBL2349",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Macrophage colony-stimulating factor 1 receptor",
+            "target_chembl_id": "CHEMBL1844",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Carbonic anhydrase 4",
+            "target_chembl_id": "CHEMBL3729",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Angiopoietin-1 receptor",
+            "target_chembl_id": "CHEMBL4128",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Cyclin-dependent kinase 5",
+            "target_chembl_id": "CHEMBL4036",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Carbonic anhydrase 9",
+            "target_chembl_id": "CHEMBL3594",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Mitogen-activated protein kinase 12",
+            "target_chembl_id": "CHEMBL4674",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Tyrosine-protein kinase Yes",
+            "target_chembl_id": "CHEMBL2073",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Mitogen-activated protein kinase kinase kinase 20",
+            "target_chembl_id": "CHEMBL3886",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Aurora kinase A",
+            "target_chembl_id": "CHEMBL4722",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Cyclin-G-associated kinase",
+            "target_chembl_id": "CHEMBL4355",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Receptor-interacting serine/threonine-protein kinase 2",
+            "target_chembl_id": "CHEMBL5014",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Aurora kinase C",
+            "target_chembl_id": "CHEMBL3935",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": null,
+            "pref_name": "NON-PROTEIN TARGET",
+            "target_chembl_id": "CHEMBL3879801",
+            "target_type": "NON-MOLECULAR"
+        },
+        {
+            "organism": null,
+            "pref_name": "Unchecked",
+            "target_chembl_id": "CHEMBL612545",
+            "target_type": "UNCHECKED"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "AP2-associated protein kinase 1",
+            "target_chembl_id": "CHEMBL3830",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Serine/threonine-protein kinase MARK2",
+            "target_chembl_id": "CHEMBL3831",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Calcium/calmodulin-dependent protein kinase type II subunit gamma",
+            "target_chembl_id": "CHEMBL3829",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Serine/threonine-protein kinase PLK4",
+            "target_chembl_id": "CHEMBL3788",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Serine/threonine-protein kinase 16",
+            "target_chembl_id": "CHEMBL3938",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Serine/threonine-protein kinase 17B",
+            "target_chembl_id": "CHEMBL3980",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Serine/threonine-protein kinase 10",
+            "target_chembl_id": "CHEMBL3981",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Tyrosine-protein kinase Fer",
+            "target_chembl_id": "CHEMBL3982",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Ephrin type-A receptor 2",
+            "target_chembl_id": "CHEMBL2068",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Ephrin type-A receptor 3",
+            "target_chembl_id": "CHEMBL4954",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Ephrin type-A receptor 8",
+            "target_chembl_id": "CHEMBL4134",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Dual specificity protein kinase TTK",
+            "target_chembl_id": "CHEMBL3983",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Tyrosine-protein kinase FRK",
+            "target_chembl_id": "CHEMBL4223",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Dual specificity protein kinase CLK1",
+            "target_chembl_id": "CHEMBL4224",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Dual specificity protein kinase CLK2",
+            "target_chembl_id": "CHEMBL4225",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Dual specificity protein kinase CLK3",
+            "target_chembl_id": "CHEMBL4226",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Cytoplasmic tyrosine-protein kinase BMX",
+            "target_chembl_id": "CHEMBL3834",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Serine/threonine-protein kinase Nek2",
+            "target_chembl_id": "CHEMBL3835",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "LIM domain kinase 1",
+            "target_chembl_id": "CHEMBL3836",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Ephrin type-A receptor 5",
+            "target_chembl_id": "CHEMBL3987",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Ephrin type-B receptor 1",
+            "target_chembl_id": "CHEMBL5072",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Ephrin type-A receptor 4",
+            "target_chembl_id": "CHEMBL3988",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Cyclin-dependent kinase 16",
+            "target_chembl_id": "CHEMBL4597",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Activated CDC42 kinase 1",
+            "target_chembl_id": "CHEMBL4599",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Serine/threonine-protein kinase 4",
+            "target_chembl_id": "CHEMBL4598",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Serine/threonine-protein kinase PAK 1",
+            "target_chembl_id": "CHEMBL4600",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Protein-tyrosine kinase 6",
+            "target_chembl_id": "CHEMBL4601",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Ephrin type-A receptor 7",
+            "target_chembl_id": "CHEMBL4602",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Calcium/calmodulin-dependent protein kinase type 1D",
+            "target_chembl_id": "CHEMBL5073",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Calcium/calmodulin-dependent protein kinase kinase 1",
+            "target_chembl_id": "CHEMBL5256",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Serine/threonine-protein kinase Nek9",
+            "target_chembl_id": "CHEMBL5257",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Calcium/calmodulin-dependent protein kinase type 1G",
+            "target_chembl_id": "CHEMBL5258",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Calcium/calmodulin-dependent protein kinase kinase 2",
+            "target_chembl_id": "CHEMBL5284",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Membrane-associated tyrosine- and threonine-specific cdc2-inhibitory kinase",
+            "target_chembl_id": "CHEMBL3984",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Mitogen-activated protein kinase kinase kinase 5",
+            "target_chembl_id": "CHEMBL5285",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "STE20-like serine/threonine-protein kinase",
+            "target_chembl_id": "CHEMBL4202",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Dual specificity protein kinase CLK4",
+            "target_chembl_id": "CHEMBL4203",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "MAP kinase-interacting serine/threonine-protein kinase 2",
+            "target_chembl_id": "CHEMBL4204",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Serine/threonine-protein kinase Nek6",
+            "target_chembl_id": "CHEMBL4309",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Mus musculus",
+            "pref_name": "Serine/threonine-protein kinase 3",
+            "target_chembl_id": "CHEMBL4310",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Serine/threonine-protein kinase PAK 6",
+            "target_chembl_id": "CHEMBL4311",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Serine/threonine-protein kinase 36",
+            "target_chembl_id": "CHEMBL4312",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "BMP-2-inducible protein kinase",
+            "target_chembl_id": "CHEMBL4522",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Serine/threonine-protein kinase pim-2",
+            "target_chembl_id": "CHEMBL4523",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Serine/threonine-protein kinase PAK 5",
+            "target_chembl_id": "CHEMBL4524",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Serine/threonine-protein kinase 17A",
+            "target_chembl_id": "CHEMBL4525",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Ephrin type-A receptor 6",
+            "target_chembl_id": "CHEMBL4526",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "TRAF2 and NCK-interacting protein kinase",
+            "target_chembl_id": "CHEMBL4527",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Serine/threonine-protein kinase 38-like",
+            "target_chembl_id": "CHEMBL4851",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Mitogen-activated protein kinase kinase kinase kinase 5",
+            "target_chembl_id": "CHEMBL4852",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Mitogen-activated protein kinase kinase kinase 4",
+            "target_chembl_id": "CHEMBL4853",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Mus musculus",
+            "pref_name": "Serine/threonine-protein kinase ULK3",
+            "target_chembl_id": "CHEMBL3832",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Mus musculus",
+            "pref_name": "BaF3",
+            "target_chembl_id": "CHEMBL614524",
+            "target_type": "CELL-LINE"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "CCRF-CEM",
+            "target_chembl_id": "CHEMBL382",
+            "target_type": "CELL-LINE"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "CCRF-CEM/VCR-1000",
+            "target_chembl_id": "CHEMBL614540",
+            "target_type": "CELL-LINE"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "HT-29",
+            "target_chembl_id": "CHEMBL384",
+            "target_type": "CELL-LINE"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "K562",
+            "target_chembl_id": "CHEMBL385",
+            "target_type": "CELL-LINE"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "MCF7",
+            "target_chembl_id": "CHEMBL387",
+            "target_type": "CELL-LINE"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "MDA-MB-468",
+            "target_chembl_id": "CHEMBL614335",
+            "target_type": "CELL-LINE"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "PC-3",
+            "target_chembl_id": "CHEMBL390",
+            "target_type": "CELL-LINE"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "SAOS-2",
+            "target_chembl_id": "CHEMBL614894",
+            "target_type": "CELL-LINE"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "SK-BR-3",
+            "target_chembl_id": "CHEMBL613834",
+            "target_type": "CELL-LINE"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "SK-OV-3",
+            "target_chembl_id": "CHEMBL614925",
+            "target_type": "CELL-LINE"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "U-937",
+            "target_chembl_id": "CHEMBL612794",
+            "target_type": "CELL-LINE"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "A549",
+            "target_chembl_id": "CHEMBL392",
+            "target_type": "CELL-LINE"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "EOL1",
+            "target_chembl_id": "CHEMBL614489",
+            "target_type": "CELL-LINE"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "A-431",
+            "target_chembl_id": "CHEMBL614069",
+            "target_type": "CELL-LINE"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "NCI-H69",
+            "target_chembl_id": "CHEMBL614805",
+            "target_type": "CELL-LINE"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "HCT-116",
+            "target_chembl_id": "CHEMBL394",
+            "target_type": "CELL-LINE"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "NCI-H460",
+            "target_chembl_id": "CHEMBL396",
+            "target_type": "CELL-LINE"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "A2780",
+            "target_chembl_id": "CHEMBL614004",
+            "target_type": "CELL-LINE"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "HeLa",
+            "target_chembl_id": "CHEMBL399",
+            "target_type": "CELL-LINE"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "MDA-MB-231",
+            "target_chembl_id": "CHEMBL400",
+            "target_type": "CELL-LINE"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "HCT-15",
+            "target_chembl_id": "CHEMBL612263",
+            "target_type": "CELL-LINE"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Serine/threonine-protein kinase PAK 4",
+            "target_chembl_id": "CHEMBL4482",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Tyrosine-protein kinase BTK",
+            "target_chembl_id": "CHEMBL5251",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Wee1-like protein kinase",
+            "target_chembl_id": "CHEMBL5491",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Tyrosine-protein kinase Fgr",
+            "target_chembl_id": "CHEMBL4454",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Ephrin type-B receptor 4",
+            "target_chembl_id": "CHEMBL5147",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "ASPC1",
+            "target_chembl_id": "CHEMBL612588",
+            "target_type": "CELL-LINE"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Cyclin-dependent kinase 18",
+            "target_chembl_id": "CHEMBL5316",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Epithelial discoidin domain-containing receptor 1",
+            "target_chembl_id": "CHEMBL5319",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Broad substrate specificity ATP-binding cassette transporter ABCG2",
+            "target_chembl_id": "CHEMBL5393",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Protein-tyrosine kinase 2-beta",
+            "target_chembl_id": "CHEMBL5469",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Casein kinase I isoform gamma-3",
+            "target_chembl_id": "CHEMBL5084",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Serine/threonine-protein kinase 32C",
+            "target_chembl_id": "CHEMBL5405",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Myosin light chain kinase family member 4",
+            "target_chembl_id": "CHEMBL5426",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Casein kinase I isoform alpha-like",
+            "target_chembl_id": "CHEMBL5520",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Serine/threonine-protein kinase 25",
+            "target_chembl_id": "CHEMBL5552",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "cAMP-dependent protein kinase catalytic subunit PRKX",
+            "target_chembl_id": "CHEMBL5818",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Phosphatidylinositol 4-phosphate 5-kinase type-1 alpha",
+            "target_chembl_id": "CHEMBL5969",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Mus musculus",
+            "pref_name": "Carbonic anhydrase 15",
+            "target_chembl_id": "CHEMBL5973",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Serine/threonine-protein kinase RIO1",
+            "target_chembl_id": "CHEMBL5975",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Cyclin-dependent kinase 14",
+            "target_chembl_id": "CHEMBL6162",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Phosphatidylinositol 5-phosphate 4-kinase type-2 beta",
+            "target_chembl_id": "CHEMBL5667",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Cyclin-dependent kinase 17",
+            "target_chembl_id": "CHEMBL5790",
+            "target_type": "SINGLE PROTEIN"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "CAL-27",
+            "target_chembl_id": "CHEMBL1075408",
+            "target_type": "CELL-LINE"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "HGC-27",
+            "target_chembl_id": "CHEMBL1075463",
+            "target_type": "CELL-LINE"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Histone deacetylase",
+            "target_chembl_id": "CHEMBL2093865",
+            "target_type": "PROTEIN FAMILY"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "cAMP-dependent protein kinase (PKA)",
+            "target_chembl_id": "CHEMBL2094138",
+            "target_type": "PROTEIN FAMILY"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Platelet-derived growth factor receptor",
+            "target_chembl_id": "CHEMBL2095189",
+            "target_type": "PROTEIN COMPLEX"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Bcr/Abl fusion protein",
+            "target_chembl_id": "CHEMBL2096618",
+            "target_type": "CHIMERIC PROTEIN"
+        },
+        {
+            "organism": "Mus musculus",
+            "pref_name": "Platelet-derived growth factor receptor",
+            "target_chembl_id": "CHEMBL2096980",
+            "target_type": "PROTEIN COMPLEX"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "Tyrosine-protein kinase ABL",
+            "target_chembl_id": "CHEMBL2111414",
+            "target_type": "PROTEIN FAMILY"
+        },
+        {
+            "organism": "Homo sapiens",
+            "pref_name": "NPM/ALK (Nucleophosmin/ALK tyrosine kinase receptor)",
+            "target_chembl_id": "CHEMBL2111387",
+            "target_type": "CHIMERIC PROTEIN"
+        }
+    ]
+}

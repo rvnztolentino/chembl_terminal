@@ -104,6 +104,51 @@ pub struct TargetDetail {
     pub proteins: Vec<TargetProtein>,
 }
 
+/// A target with the `target_type` ChEMBL gives it.
+///
+/// The type is the difference between a measurement against one protein and a
+/// readout on whole cells, which are not the same kind of evidence. It is the
+/// string ChEMBL uses, such as `SINGLE PROTEIN`, `CELL-LINE` or `UNCHECKED`;
+/// `None` means ChEMBL reported none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TargetSummary {
+    pub target: TargetRef,
+    pub target_type: Option<String>,
+}
+
+/// What ChEMBL says about how firmly an assay is tied to its target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AssayInfo {
+    pub assay_chembl_id: String,
+    /// ChEMBL's confidence score, 0 to 9. Higher means the activity is more
+    /// firmly tied to the named target; 9 is a single protein.
+    pub confidence_score: Option<i64>,
+    /// ChEMBL's own wording for that score.
+    pub confidence_description: Option<String>,
+    /// BioAssay Ontology format, such as `protein format` or
+    /// `cell-based format`.
+    pub bao_label: Option<String>,
+}
+
+impl AssayInfo {
+    /// Build one from stored fields, for a caller keeping its own copy.
+    pub fn new(
+        assay_chembl_id: impl Into<String>,
+        confidence_score: Option<i64>,
+        confidence_description: Option<String>,
+        bao_label: Option<String>,
+    ) -> Self {
+        Self {
+            assay_chembl_id: assay_chembl_id.into(),
+            confidence_score,
+            confidence_description,
+            bao_label,
+        }
+    }
+}
+
 /// ChEMBL assay type. Measurements from different assay types are not
 /// comparable and should not be pooled.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]

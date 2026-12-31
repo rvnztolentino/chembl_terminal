@@ -6,8 +6,14 @@ mod support;
 
 use chembl_api::raw::{RawActivity, RawActivityList};
 use chembl_api::{ActivityRecord, AssayType};
-use chembl_terminal::analysis::{CensoredPolicy, Filters, analyse};
+use chembl_terminal::analysis::{CensoredPolicy, Filters, Section, TargetKinds, analyse};
 use support::fixture;
+
+/// The real page names targets of several types; the types themselves are
+/// fetched separately, so an analysis of the page alone knows none.
+fn kinds() -> TargetKinds {
+    TargetKinds::default()
+}
 
 fn parsed_page() -> Vec<ActivityRecord> {
     let list: RawActivityList =
@@ -21,7 +27,7 @@ fn parsed_page() -> Vec<ActivityRecord> {
 #[test]
 fn real_data_is_never_pooled_across_type_assay_or_unit() {
     let records = parsed_page();
-    let analysis = analyse(&records, "CHEMBL941", &Filters::default());
+    let analysis = analyse(&records, "CHEMBL941", &kinds(), &Filters::default());
 
     for group in &analysis.groups {
         let ids = &group.activity_ids;
@@ -32,7 +38,14 @@ fn real_data_is_never_pooled_across_type_assay_or_unit() {
                 .expect("grouped record exists");
             assert_eq!(record.standard_type, group.key.standard_type);
             assert_eq!(record.assay_type, group.key.assay_type);
-            assert_eq!(record.units, group.key.units);
+            if record.units == group.key.units {
+                // The usual case: same unit as the row.
+            } else {
+                // The only records folded across units are those with no
+                // unit and no value, which are counted, never summarised.
+                assert_eq!(record.units, None, "activity {id}");
+                assert_eq!(record.value, None, "activity {id}");
+            }
             assert_eq!(record.target, group.key.target);
             assert_eq!(record.assay_variant_mutation, group.key.variant);
         }
@@ -68,7 +81,7 @@ fn the_abl1_binding_ic50_group_matches_a_hand_check() {
     // Halfway between 98 and 110 on a log scale is 103.8; range 38-1100.
     // The two mutant records (T315I, T315N) are bounds, in rows of their own.
     let records = parsed_page();
-    let analysis = analyse(&records, "CHEMBL941", &Filters::default());
+    let analysis = analyse(&records, "CHEMBL941", &kinds(), &Filters::default());
     let group = analysis
         .groups
         .iter()
@@ -95,7 +108,7 @@ fn the_abl1_binding_ic50_group_matches_a_hand_check() {
 fn each_abl1_mutant_keeps_its_own_kd() {
     // Read by hand from the fixture. Pooled, these seven gave a "median" of
     // 44 nM, which is only the Y253F value.
-    let analysis = analyse(&parsed_page(), "CHEMBL941", &Filters::default());
+    let analysis = analyse(&parsed_page(), "CHEMBL941", &kinds(), &Filters::default());
     let mut found: Vec<(Option<&str>, usize, f64)> = analysis
         .groups
         .iter()
@@ -126,7 +139,7 @@ fn censored_records_in_real_data_stay_out_of_summaries() {
     let censored_total = records.iter().filter(|r| r.relation.is_censored()).count();
     assert!(censored_total > 0, "the fixture must contain censored rows");
 
-    let flagged = analyse(&records, "CHEMBL941", &Filters::default());
+    let flagged = analyse(&records, "CHEMBL941", &kinds(), &Filters::default());
     let summarised: usize = flagged
         .groups
         .iter()
@@ -146,6 +159,7 @@ fn censored_records_in_real_data_stay_out_of_summaries() {
     let dropped = analyse(
         &records,
         "CHEMBL941",
+        &kinds(),
         &Filters {
             censored: CensoredPolicy::Drop,
             ..Filters::default()
@@ -170,6 +184,7 @@ fn organism_filtering_on_real_data_reports_its_exclusions() {
     let human = analyse(
         &records,
         "CHEMBL941",
+        &kinds(),
         &Filters {
             organism: Some("Homo sapiens".to_string()),
             ..Filters::default()
@@ -187,4 +202,78 @@ fn organism_filtering_on_real_data_reports_its_exclusions() {
         records.len(),
         "nothing may vanish without being counted"
     );
+}
+
+/// ChEMBL's own `target_type` for every target in the page, captured beside it.
+fn real_kinds() -> TargetKinds {
+    let saved: serde_json::Value =
+        serde_json::from_str(&fixture("target_batch.json")).expect("fixture parses");
+    let mut kinds = TargetKinds::default();
+    for target in saved["targets"].as_array().expect("a list") {
+        kinds.insert(
+            target["target_chembl_id"].as_str().expect("an id"),
+            target["target_type"].as_str(),
+        );
+    }
+    kinds
+}
+
+#[test]
+fn real_targets_are_sectioned_so_proteins_come_before_cells() {
+    let records = parsed_page();
+    let analysis = analyse(&records, "CHEMBL941", &real_kinds(), &Filters::default());
+
+    let sections: Vec<Section> = analysis.groups.iter().map(|group| group.section).collect();
+    let mut sorted = sections.clone();
+    sorted.sort();
+    assert_eq!(sections, sorted, "sections are never interleaved");
+    assert!(
+        sections.contains(&Section::Proteins) && sections.contains(&Section::Phenotypic),
+        "the real page holds both"
+    );
+    assert!(
+        !sections.contains(&Section::UnknownType),
+        "every target in the page has a captured type"
+    );
+
+    let first_cell = sections
+        .iter()
+        .position(|section| *section == Section::Phenotypic)
+        .expect("a cell row");
+    let last_protein = sections
+        .iter()
+        .rposition(|section| *section == Section::Proteins)
+        .expect("a protein row");
+    assert!(last_protein < first_cell, "proteins come first");
+
+    // K562 is a cell line, however many records it has.
+    let k562 = analysis
+        .groups
+        .iter()
+        .find(|group| group.key.target.chembl_id == "CHEMBL385")
+        .expect("K562 is in the page");
+    assert_eq!(k562.section, Section::Phenotypic);
+    assert!(!k562.target_kind.is_one_protein());
+
+    let abl1 = analysis
+        .groups
+        .iter()
+        .find(|group| group.key.target.chembl_id == "CHEMBL1862")
+        .expect("ABL1 is in the page");
+    assert_eq!(abl1.section, Section::Proteins);
+    assert!(abl1.target_kind.is_one_protein());
+
+    // A target's own rows stay together, Ki and Kd before IC50.
+    let abl1_rows: Vec<&str> = analysis
+        .groups
+        .iter()
+        .filter(|group| group.key.target.chembl_id == "CHEMBL1862" && group.key.variant.is_none())
+        .map(|group| group.key.standard_type.as_str())
+        .collect();
+    let binding = ["Ki", "Kd"];
+    let last_binding = abl1_rows.iter().rposition(|kind| binding.contains(kind));
+    let first_other = abl1_rows.iter().position(|kind| !binding.contains(kind));
+    if let (Some(last), Some(first)) = (last_binding, first_other) {
+        assert!(last < first, "{abl1_rows:?}");
+    }
 }

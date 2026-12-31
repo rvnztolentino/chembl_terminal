@@ -11,7 +11,7 @@ use ratatui::widgets::{ListState, TableState};
 
 use crate::analysis::{
     ActivityGroup, Analysis, CensoredPolicy, Filters, GroupKey, GroupRecord, analyse,
-    compare_optional, group_records,
+    compare_optional, group_records, type_rank,
 };
 use crate::app::{Loaded, ProteinInfo, variants_for_target};
 use crate::util::canonical_activity_type;
@@ -123,7 +123,12 @@ pub struct Explorer {
 
 impl Explorer {
     pub fn new(loaded: Loaded, filters: Filters) -> Self {
-        let analysis = analyse(&loaded.records, &loaded.compound.chembl_id, &filters);
+        let analysis = analyse(
+            &loaded.records,
+            &loaded.compound.chembl_id,
+            &loaded.target_kinds,
+            &filters,
+        );
         let items = filter_items(&loaded.records, &filters);
         let mut explorer = Self {
             loaded,
@@ -479,6 +484,7 @@ impl Explorer {
         self.analysis = analyse(
             &self.loaded.records,
             &self.loaded.compound.chembl_id,
+            &self.loaded.target_kinds,
             &self.filters,
         );
         self.arrange(selected);
@@ -545,6 +551,13 @@ fn compare_groups(sort: Sort, a: &ActivityGroup, b: &ActivityGroup) -> Ordering 
         Some(other) => (1, other.to_string()),
         None => (2, String::new()),
     };
+    // Sections come first whatever the sort: a cell readout and a protein
+    // measurement are not the same kind of evidence, so they are never
+    // interleaved.
+    let by_section = a.section.cmp(&b.section);
+    if by_section != Ordering::Equal {
+        return by_section;
+    }
     match sort {
         // Rows arrive with equal samples already in a sensible order, and
         // the sort is stable.
@@ -565,16 +578,6 @@ fn compare_groups(sort: Sort, a: &ActivityGroup, b: &ActivityGroup) -> Ordering 
                 )
             }),
     }
-}
-
-/// Ki, Kd, IC50, EC50, then anything else by name.
-fn type_rank(standard_type: &str) -> (usize, String) {
-    let upper = standard_type.to_ascii_uppercase();
-    let rank = ["KI", "KD", "IC50", "EC50"]
-        .iter()
-        .position(|t| *t == upper)
-        .unwrap_or(4);
-    (rank, upper)
 }
 
 /// Every switch the menu offers, counted over the records of the requested

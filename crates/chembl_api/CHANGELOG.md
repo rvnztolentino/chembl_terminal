@@ -9,7 +9,14 @@ First release.
 
 - `ChemblClient`, a blocking client for compounds, targets and bioactivity
   records: `status`, `molecule_by_id`, `molecules_by_name`, `target_by_id`,
-  `target_detail` and `activities`.
+  `target_detail`, `targets`, `assays` and `activities`.
+- `targets` and `assays` look several IDs up at once (200 a request), halving a
+  batch ChEMBL is too slow for, down to one ID per request. They return
+  `TargetSummary` (with ChEMBL's `target_type`) and `AssayInfo` (confidence
+  score, its description, and the BAO format).
+- `canonical_standard_type` knows Ki, Kd, Km, IC50, IC90, EC50, EC90, AC50,
+  GI50, CC50, TC50, LC50, MIC, MIC50, MIC90, MBC, Potency, Activity, Inhibition
+  and ED50; `is_known_standard_type` says whether a spelling is one of them.
 - `ClientConfig::new` takes your `User-Agent`. There is no default, because
   ChEMBL should be able to tell who is calling.
 - `activities` covers every form of a parent compound, salts included, and

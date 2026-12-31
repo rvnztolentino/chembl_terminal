@@ -20,10 +20,32 @@ Measurements are grouped by target, mutant form, assay type, measurement type
 is shown with its sample size and spread. Medians and quartiles of
 concentrations are calculated on a log scale, everything else on a linear one.
 
+Rows are split into sections by what ChEMBL calls the target: single proteins
+and complexes, then chimeric proteins, then protein families, then cells and
+organisms, then unchecked and non-molecular rows. Only the first two support a
+statement about potency at a named protein; a cell or organism row is a
+phenotypic readout. --limit applies to each section. A target's own rows stay
+together, with Ki and Kd before IC50 and EC50.
+
+IC50 and EC50 depend on the conditions of the assay that produced them: for a
+kinase on the ATP concentration (Cheng-Prusoff), for cells on seeding density
+and incubation time. Ki and Kd do not. Km is a substrate constant, not a
+potency, and is never ranked with Ki. The pCHEMBL column is ChEMBL's own
+pchembl_value, never computed here.
+
 Records that report a bound ('>' or '<') are flagged, never treated as exact
-values, and missing data is counted rather than filled in. Potential duplicates
-and records with a ChEMBL warning are counted but left out of the summaries.
-Every filter in force is printed above the results.";
+values, and missing data is counted rather than filled in. A record ChEMBL
+reports as inactive is counted as a result of its own, not as a missing value.
+When a row's median rests on fewer than half of its records it is marked as
+coming from the measurable minority, which reads more potent than the row as a
+whole; a row whose values span more than 100-fold is marked as too widely
+spread for a median. Potential duplicates and records with a ChEMBL warning are
+counted but left out of the summaries. Every filter in force is printed above
+the results.
+
+ChEMBL matches a measurement type's spelling exactly, capital letters included.
+Known types are corrected (gi50 becomes GI50); anything else is sent as typed,
+and the notes say so when nothing comes back.";
 
 const AFTER_HELP: &str = "Data from ChEMBL (EMBL-EBI), CC BY-SA 3.0 Unported.
 See the README for the licence and the citations ChEMBL asks for.";
@@ -138,6 +160,23 @@ pub struct CompoundArgs {
     /// form, and why any was left out. With --json, every record is included.
     #[arg(long)]
     pub show_records: bool,
+
+    /// Add a CONF column with ChEMBL's assay confidence (0 to 9) for the rows
+    /// shown, and optionally hide rows below a minimum.
+    ///
+    /// Off by default: it asks ChEMBL about the assays behind the rows on
+    /// show, not the whole compound, so an ordinary lookup stays as fast as
+    /// it was. The answers are cached. A row whose score ChEMBL does not give
+    /// is reported as unknown and is never hidden. The interactive view does
+    /// not have this flag.
+    #[arg(
+        long,
+        value_name = "MIN",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "0"
+    )]
+    pub assay_confidence: Option<i64>,
 
     #[command(flatten)]
     pub source: SourceArgs,

@@ -461,9 +461,21 @@ fn sorting_by_median_never_ranks_across_types_or_units() {
         .iter()
         .map(|&i| &explorer.analysis.groups[i])
         .collect();
+    // Sections come first whatever the sort, so each is checked on its own.
+    let mut sections = Vec::new();
     let mut finished = Vec::new();
     for pair in groups.windows(2) {
         let block = |i: usize| (&pair[i].key.standard_type, &pair[i].key.units);
+        if pair[0].section != pair[1].section {
+            sections.push(pair[0].section);
+            assert!(
+                !sections.contains(&pair[1].section),
+                "{:?} appears in two separate places",
+                pair[1].section
+            );
+            finished.clear();
+            continue;
+        }
         if block(0) != block(1) {
             finished.push(block(0));
             assert!(

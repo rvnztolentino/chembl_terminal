@@ -15,7 +15,7 @@ use crate::{
 /// Bumped when the JSON changes in a breaking way. Version 4 leaves potential
 /// duplicates out of summaries unless asked, calculates concentrations on a
 /// log scale, and can carry the single records.
-pub const SCHEMA_VERSION: u32 = 4;
+pub const SCHEMA_VERSION: u32 = 5;
 
 #[derive(Debug, Serialize)]
 struct Attribution {
@@ -92,7 +92,17 @@ pub fn render(report: &Report, show_records: bool) -> Result<String, serde_json:
              include them; when nothing is left, `no_summary_because` says why. `n_other_form` counts records \
              measured on another form of the compound, such as a salt. Censored records \
              ('>', '<', '>=', '<=') are listed in `censored_values` and never summarised. \
-             Records with no value are counted in `n_missing_value` and never interpolated.",
+             Records with no value are counted in `n_missing_value` and never interpolated. \
+             `target_kind` is ChEMBL's target_type as this tool reads it, and `section` groups the rows by \
+             it: `proteins` (one named protein or complex) and `chimeric` support a statement about potency \
+             at a target, `families` does not say which member was measured, `phenotypic` is a cell or \
+             organism readout, `unverified` covers unchecked, ADMET and non-molecular rows, and \
+             `unknown-type` means the type was not looked up. `n_inactive` counts records ChEMBL reports as \
+             inactive, which are results rather than missing values and are not counted in \
+             `n_missing_value`; `n_without_units` counts records folded in that carry no unit. \
+             `median_pchembl` and `n_pchembl` report ChEMBL's own pchembl_value and are never computed \
+             here. `confidence` is present only with --assay-confidence and holds ChEMBL's assay confidence \
+             scores (0 to 9) for the assays behind the row.",
         report,
         records,
     };

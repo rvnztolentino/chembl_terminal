@@ -14,14 +14,23 @@
 //! * Concentrations are summarised on a log scale, everything else on a linear
 //!   one; see [`Scale`].
 //! * Records without a value are counted, never interpolated.
+//! * Rows are grouped into sections by ChEMBL's `target_type`, because a
+//!   number measured against one protein and a readout on whole cells are not
+//!   the same kind of evidence; see [`Section`].
+//! * A record ChEMBL reports as inactive is counted as a result, not as a
+//!   missing value.
+//! * A median resting on a minority of a row's records, or spanning more than
+//!   [`WIDE_SPREAD`]-fold, is marked rather than presented as a central value.
 //! * Every filter is explicit and reported, so nothing is dropped silently.
 
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, HashSet};
 
 use serde::Serialize;
 
-use chembl_api::{ActivityRecord, AssayType, Relation, TargetRef, canonical_standard_type};
+use chembl_api::{
+    ActivityRecord, AssayType, Relation, TargetRef, canonical_standard_type, is_known_standard_type,
+};
 
 /// What to do with records whose relation is `>`/`<`/`>=`/`<=`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -149,6 +158,206 @@ impl GroupKey {
     }
 }
 
+/// What ChEMBL's `target_type` says about the kind of evidence a row holds.
+///
+/// ChEMBL calls everything an activity was recorded against a "target",
+/// including cell lines, whole organisms and rows it has not checked. Only a
+/// single protein or a defined complex supports a statement about potency at
+/// a named protein.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum TargetKind {
+    SingleProtein,
+    ProteinComplex,
+    ChimericProtein,
+    ProteinFamily,
+    CellLine,
+    Organism,
+    Tissue,
+    Subcellular,
+    Admet,
+    Unchecked,
+    NonMolecular,
+    /// A `target_type` ChEMBL introduced after this was written.
+    Other(String),
+    /// Not looked up, or ChEMBL reported none.
+    Unknown,
+}
+
+impl TargetKind {
+    /// Read ChEMBL's own `target_type` string.
+    pub fn parse(raw: Option<&str>) -> Self {
+        let Some(raw) = raw.map(str::trim).filter(|raw| !raw.is_empty()) else {
+            return Self::Unknown;
+        };
+        match raw.to_ascii_uppercase().as_str() {
+            "SINGLE PROTEIN" => Self::SingleProtein,
+            "PROTEIN COMPLEX" | "PROTEIN COMPLEX GROUP" => Self::ProteinComplex,
+            "CHIMERIC PROTEIN" => Self::ChimericProtein,
+            "PROTEIN FAMILY" | "PROTEIN-PROTEIN INTERACTION" | "SELECTIVITY GROUP" => {
+                Self::ProteinFamily
+            }
+            "CELL-LINE" => Self::CellLine,
+            "ORGANISM" => Self::Organism,
+            "TISSUE" => Self::Tissue,
+            "SUBCELLULAR" => Self::Subcellular,
+            "ADMET" => Self::Admet,
+            "UNCHECKED" => Self::Unchecked,
+            "NON-MOLECULAR" | "NO TARGET" | "UNDEFINED" => Self::NonMolecular,
+            _ => Self::Other(raw.to_string()),
+        }
+    }
+
+    /// Which part of the table this row belongs in.
+    pub fn section(&self) -> Section {
+        match self {
+            Self::SingleProtein | Self::ProteinComplex => Section::Proteins,
+            Self::ChimericProtein => Section::Chimeric,
+            Self::ProteinFamily => Section::Families,
+            Self::CellLine | Self::Organism | Self::Tissue | Self::Subcellular => {
+                Section::Phenotypic
+            }
+            Self::Admet | Self::Unchecked | Self::NonMolecular | Self::Other(_) => {
+                Section::Unverified
+            }
+            Self::Unknown => Section::UnknownType,
+        }
+    }
+
+    /// ChEMBL's wording, in lower case.
+    pub fn label(&self) -> &str {
+        match self {
+            Self::SingleProtein => "single protein",
+            Self::ProteinComplex => "protein complex",
+            Self::ChimericProtein => "chimeric protein",
+            Self::ProteinFamily => "protein family",
+            Self::CellLine => "cell line",
+            Self::Organism => "organism",
+            Self::Tissue => "tissue",
+            Self::Subcellular => "subcellular",
+            Self::Admet => "ADMET",
+            Self::Unchecked => "unchecked",
+            Self::NonMolecular => "non-molecular",
+            Self::Other(raw) => raw,
+            Self::Unknown => "type unknown",
+        }
+    }
+
+    /// A few characters for a narrow column.
+    pub fn short(&self) -> &str {
+        match self {
+            Self::SingleProtein => "prot",
+            Self::ProteinComplex => "cplx",
+            Self::ChimericProtein => "chim",
+            Self::ProteinFamily => "fam",
+            Self::CellLine => "cell",
+            Self::Organism => "org",
+            Self::Tissue => "tiss",
+            Self::Subcellular => "subc",
+            Self::Admet => "admet",
+            Self::Unchecked => "unchk",
+            Self::NonMolecular => "nonmol",
+            Self::Other(_) => "other",
+            Self::Unknown => "?",
+        }
+    }
+
+    /// Whether a row of this kind measures one named protein.
+    pub fn is_one_protein(&self) -> bool {
+        matches!(self, Self::SingleProtein | Self::ProteinComplex)
+    }
+}
+
+/// A part of the table, most interpretable first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Section {
+    /// One named protein or a defined complex.
+    Proteins,
+    /// A fusion construct, such as Bcr/Abl.
+    Chimeric,
+    /// A family, where the record does not say which member.
+    Families,
+    /// Cells, organisms or tissue: a phenotypic readout.
+    Phenotypic,
+    /// ChEMBL has not tied these to a molecular target.
+    Unverified,
+    /// The type was not looked up, or ChEMBL reported none.
+    UnknownType,
+}
+
+impl Section {
+    pub const ALL: [Self; 6] = [
+        Self::Proteins,
+        Self::Chimeric,
+        Self::Families,
+        Self::Phenotypic,
+        Self::Unverified,
+        Self::UnknownType,
+    ];
+
+    pub fn heading(self) -> &'static str {
+        match self {
+            Self::Proteins => "Single proteins and complexes",
+            Self::Chimeric => "Chimeric proteins",
+            Self::Families => "Protein families",
+            Self::Phenotypic => "Cells, organisms and tissue",
+            Self::Unverified => "Unchecked, ADMET and non-molecular",
+            Self::UnknownType => "Target type not known",
+        }
+    }
+
+    /// What a number in this section may and may not be called.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::Proteins => "potency at the named protein",
+            Self::Chimeric => "potency at a fusion construct, not at either protein on its own",
+            Self::Families => "a family, so the record does not say which member was measured",
+            Self::Phenotypic => {
+                "a cell or organism readout, not a potency at a target: it depends on \
+                 uptake, efflux, growth and anything else the cell does"
+            }
+            Self::Unverified => "ChEMBL has not tied these records to a molecular target",
+            Self::UnknownType => {
+                "the target type was not looked up, so the kind of evidence is unknown"
+            }
+        }
+    }
+}
+
+/// ChEMBL's `target_type` for each target seen, by ChEMBL ID.
+#[derive(Debug, Clone, Default)]
+pub struct TargetKinds(BTreeMap<String, TargetKind>);
+
+impl TargetKinds {
+    pub fn insert(&mut self, chembl_id: impl Into<String>, target_type: Option<&str>) {
+        self.0
+            .insert(chembl_id.into(), TargetKind::parse(target_type));
+    }
+
+    /// The kind of one target; [`TargetKind::Unknown`] when it was not looked
+    /// up, which is never guessed at.
+    pub fn get(&self, chembl_id: &str) -> TargetKind {
+        self.0
+            .get(chembl_id)
+            .cloned()
+            .unwrap_or(TargetKind::Unknown)
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// From this fold-change between the smallest and largest value, a median is
+/// no longer presented as a central value.
+pub const WIDE_SPREAD: f64 = 100.0;
+
 /// The scale a median and its quartiles were calculated on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -262,6 +471,14 @@ impl ValueSummary {
         self.n > 1
     }
 
+    /// True when the values are spread too widely for a median to stand for
+    /// them: more than [`WIDE_SPREAD`]-fold overall, or an interquartile
+    /// range spanning more than one order of magnitude.
+    pub fn is_too_wide(&self) -> bool {
+        let wide = |low: f64, high: f64, factor: f64| low > 0.0 && high / low > factor;
+        self.has_spread() && (wide(self.min, self.max, WIDE_SPREAD) || wide(self.q1, self.q3, 10.0))
+    }
+
     /// Ratio between the largest and smallest value, when both are positive.
     pub fn fold_range(&self) -> Option<f64> {
         if self.n > 1 && self.min > 0.0 {
@@ -283,6 +500,10 @@ pub struct CensoredValue {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ActivityGroup {
     pub key: GroupKey,
+    /// What ChEMBL calls this target.
+    pub target_kind: TargetKind,
+    /// Which part of the table the row belongs in; follows `target_kind`.
+    pub section: Section,
     /// Summary of the exact values, or `None` when the group has none.
     pub summary: Option<ValueSummary>,
     /// Why there is no summary; `None` when there is one.
@@ -298,6 +519,22 @@ pub struct ActivityGroup {
     pub n_potential_duplicate: usize,
     /// Records measured on another form of the compound, such as a salt.
     pub n_other_form: usize,
+    /// Records ChEMBL reports as inactive: a result, not a missing value.
+    /// Some of these are also counted in `n_censored`, since ChEMBL often
+    /// writes an inactive result as a bound.
+    pub n_inactive: usize,
+    /// Records with no units, folded in from a row that existed only because
+    /// inactive records carry none.
+    pub n_without_units: usize,
+    /// ChEMBL's own pChEMBL values among the records behind `summary`, never
+    /// computed here.
+    pub n_pchembl: usize,
+    /// Median of those pChEMBL values, on their own (already logarithmic)
+    /// scale. `None` when no record carries one.
+    pub median_pchembl: Option<f64>,
+    /// What ChEMBL says about the assays behind this row; `None` unless asked
+    /// for with `--assay-confidence`.
+    pub confidence: Option<ConfidenceSummary>,
     /// Whether flagged records were allowed into the summary.
     pub validity_flagged_in_summary: bool,
     /// Whether potential duplicates were allowed into the summary.
@@ -306,9 +543,70 @@ pub struct ActivityGroup {
     pub documents: usize,
     pub year_range: Option<(i64, i64)>,
     pub activity_ids: Vec<i64>,
+    /// The assays behind the row, for `--assay-confidence`.
+    pub assay_ids: Vec<String>,
+}
+
+/// What ChEMBL's confidence scores say about the assays behind one row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct ConfidenceSummary {
+    /// Assays whose score is known.
+    pub n_assays: usize,
+    /// Assays behind the row whose score could not be fetched.
+    pub n_unknown: usize,
+    pub lowest: Option<i64>,
+    pub median: Option<i64>,
+    /// ChEMBL's wording for the lowest score.
+    pub lowest_description: Option<String>,
+}
+
+impl ConfidenceSummary {
+    /// A few words for a row's caveats.
+    pub fn describe(&self) -> String {
+        match (self.lowest, self.median) {
+            (Some(lowest), Some(median)) if lowest != median => {
+                format!("ChEMBL confidence {lowest}-{median} of 9")
+            }
+            (Some(lowest), _) => format!("ChEMBL confidence {lowest} of 9"),
+            _ => "ChEMBL confidence not known".to_string(),
+        }
+    }
+
+    /// Build from the scores behind one row. `n_unknown` counts the assays
+    /// whose score is not available, which is never read as a low score.
+    pub fn from_scores(scores: &[i64], n_unknown: usize) -> Self {
+        let mut sorted: Vec<i64> = scores.to_vec();
+        sorted.sort_unstable();
+        Self {
+            n_assays: sorted.len(),
+            n_unknown,
+            lowest: sorted.first().copied(),
+            median: sorted.get(sorted.len() / 2).copied(),
+            lowest_description: None,
+        }
+    }
 }
 
 impl ActivityGroup {
+    /// True when the median rests on fewer than half of the row's records, so
+    /// it describes the measurable minority and reads more potent than the
+    /// whole row.
+    pub fn median_is_from_a_minority(&self) -> bool {
+        let n = self.summary.as_ref().map_or(0, |summary| summary.n);
+        n > 0 && n * 2 < self.n_records
+    }
+
+    /// True when the values are spread too widely to summarise.
+    pub fn is_too_wide(&self) -> bool {
+        self.summary.as_ref().is_some_and(ValueSummary::is_too_wide)
+    }
+
+    /// Records that gave no measurable number: inactive, or a bound.
+    pub fn n_not_measurable(&self) -> usize {
+        self.n_records - self.n_exact
+    }
+
     /// A one-line statement of what to know about the records behind this
     /// group's summary, and what is missing from it.
     pub fn missing_note(&self) -> Option<String> {
@@ -354,6 +652,12 @@ impl ActivityGroup {
         }
         if self.n_other_form > 0 {
             parts.push(format!("{} on another form", self.n_other_form));
+        }
+        if self.n_inactive > 0 {
+            parts.push(format!("{} reported inactive", self.n_inactive));
+        }
+        if let Some(confidence) = &self.confidence {
+            parts.push(confidence.describe());
         }
         if parts.is_empty() {
             None
@@ -413,6 +717,39 @@ pub fn exclusion_reason(record: &ActivityRecord, filters: &Filters) -> Option<&'
     None
 }
 
+/// Whether ChEMBL reports that the compound was tested and found inactive.
+///
+/// An explicit negative is a result: it is counted as one, and kept apart
+/// from a value that is simply absent. "Not determined" and the like are
+/// absences, not negatives.
+pub fn is_reported_inactive(record: &ActivityRecord) -> bool {
+    // No allocation: this runs on every record of every fetch.
+    let says_inactive = |text: &str| {
+        let text = text.trim();
+        [
+            "inactive",
+            "inactive.",
+            "not active",
+            "not active.",
+            "no activity",
+        ]
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(text))
+            // ChEMBL writes, for example,
+            // "Inhibition < 50% @ 10 uM and thus dose-reponse curve not measured".
+            || ["inhibition <", "inhibition of <"].iter().any(|start| {
+                text.len() >= start.len()
+                    && text.is_char_boundary(start.len())
+                    && text[..start.len()].eq_ignore_ascii_case(start)
+            })
+    };
+    record
+        .activity_comment
+        .as_deref()
+        .is_some_and(says_inactive)
+        || record.text_value.as_deref().is_some_and(says_inactive)
+}
+
 /// A record behind a group, with its place in the summary.
 pub struct GroupRecord<'a> {
     pub record: &'a ActivityRecord,
@@ -458,8 +795,14 @@ pub(crate) fn compare_optional(a: Option<f64>, b: Option<f64>) -> Ordering {
 /// Apply `filters` to `records`, then group and summarise what is left.
 ///
 /// `compound_id` is the compound being looked at; records measured on any
-/// other form of it are pooled, and counted per group.
-pub fn analyse(records: &[ActivityRecord], compound_id: &str, filters: &Filters) -> Analysis {
+/// other form of it are pooled, and counted per group. `kinds` says what
+/// ChEMBL calls each target, which decides the sections.
+pub fn analyse(
+    records: &[ActivityRecord],
+    compound_id: &str,
+    kinds: &TargetKinds,
+    filters: &Filters,
+) -> Analysis {
     let mut counts = RecordCounts {
         fetched: records.len(),
         ..RecordCounts::default()
@@ -511,22 +854,15 @@ pub fn analyse(records: &[ActivityRecord], compound_id: &str, filters: &Filters)
         buckets.entry(key).or_default().push(record);
     }
 
+    let folded = fold_unitless(&mut buckets);
+
     let mut groups: Vec<ActivityGroup> = buckets
         .into_iter()
-        .map(|(key, records)| build_group(key, &records, compound_id, filters))
+        .map(|(key, records)| build_group(key, &records, compound_id, kinds, filters))
         .collect();
+    order_groups(&mut groups);
 
-    // Most-measured groups first; within equal n, the more potent median.
-    groups.sort_by(|a, b| {
-        // By the n on show, then the lowest median.
-        let n = |g: &ActivityGroup| g.summary.as_ref().map_or(0, |s| s.n);
-        let median = |g: &ActivityGroup| g.summary.as_ref().map(|s| s.median);
-        n(b).cmp(&n(a))
-            .then_with(|| compare_optional(median(a), median(b)))
-            .then_with(|| a.key.cmp(&b.key))
-    });
-
-    let notes = build_notes(&counts, &groups, filters);
+    let notes = build_notes(&counts, &groups, folded, filters);
 
     Analysis {
         filters: filters.clone(),
@@ -536,24 +872,160 @@ pub fn analyse(records: &[ActivityRecord], compound_id: &str, filters: &Filters)
     }
 }
 
+/// Fold records with no units into the row they belong to, and return how
+/// many moved.
+///
+/// ChEMBL reports an inactive result with neither a value nor a unit. Such
+/// records would otherwise form a row of their own beside the measurements of
+/// the same target and type, inflating the row and target counts. They are
+/// folded in as counts only, since they carry no number to summarise. With
+/// more than one candidate unit, which row they belong to would be a guess,
+/// so they stay where they are.
+fn fold_unitless(buckets: &mut BTreeMap<GroupKey, Vec<&ActivityRecord>>) -> usize {
+    // Index the rows that do have a unit once, rather than scanning every key
+    // again for each unit-less row: a large compound has thousands of rows.
+    let mut unitless: Vec<GroupKey> = Vec::new();
+    let mut by_row: BTreeMap<RowWithoutUnit, Vec<GroupKey>> = BTreeMap::new();
+    for key in buckets.keys() {
+        if key.units.is_none() {
+            unitless.push(key.clone());
+        } else {
+            by_row
+                .entry(row_without_unit(key))
+                .or_default()
+                .push(key.clone());
+        }
+    }
+
+    let mut folded = 0;
+    for key in unitless {
+        // With more than one candidate unit, which row the records belong to
+        // would be a guess, so they stay where they are.
+        let Some([target]) = by_row.get(&row_without_unit(&key)).map(Vec::as_slice) else {
+            continue;
+        };
+        let target = target.clone();
+        let Some(records) = buckets.remove(&key) else {
+            continue;
+        };
+        folded += records.len();
+        buckets.entry(target).or_default().extend(records);
+    }
+    folded
+}
+
+/// A row's identity apart from its unit.
+type RowWithoutUnit = (String, Option<String>, AssayType, String);
+
+fn row_without_unit(key: &GroupKey) -> RowWithoutUnit {
+    (
+        key.target.chembl_id.clone(),
+        key.variant.clone(),
+        key.assay_type.clone(),
+        key.standard_type.clone(),
+    )
+}
+
+/// Order the table: sections first, then the targets with the most
+/// measurements, keeping each target's own rows together with its binding
+/// constants (Ki, Kd) before its functional numbers.
+fn order_groups(groups: &mut Vec<ActivityGroup>) {
+    let n = |group: &ActivityGroup| group.summary.as_ref().map_or(0, |s| s.n);
+    let median = |group: &ActivityGroup| group.summary.as_ref().map(|s| s.median);
+
+    // The largest n each target reaches, so a target's rows stay together
+    // wherever its best row sits.
+    let mut best: BTreeMap<(Section, &str), usize> = BTreeMap::new();
+    for group in groups.iter() {
+        let key = (group.section, group.key.target.chembl_id.as_str());
+        let entry = best.entry(key).or_default();
+        *entry = (*entry).max(n(group));
+    }
+    // One key per row, built once: a compound with a thousand targets would
+    // otherwise rebuild them on every comparison.
+    let keys: Vec<Ranking> = groups
+        .iter()
+        .map(|group| {
+            (
+                group.section,
+                Reverse(
+                    best.get(&(group.section, group.key.target.chembl_id.as_str()))
+                        .copied()
+                        .unwrap_or(0),
+                ),
+                group.key.target.chembl_id.clone(),
+                // Within one target: the normal form first, then by
+                // measurement type, then the larger sample.
+                group.key.variant.clone(),
+                type_rank(&group.key.standard_type),
+                Reverse(n(group)),
+            )
+        })
+        .collect();
+
+    let mut ordered: Vec<(Ranking, ActivityGroup)> =
+        keys.into_iter().zip(std::mem::take(groups)).collect();
+    ordered.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| compare_optional(median(&a.1), median(&b.1)))
+            .then_with(|| a.1.key.cmp(&b.1.key))
+    });
+    groups.extend(ordered.into_iter().map(|(_, group)| group));
+}
+
+/// Where a row sits in the table, as far as plain ordering takes it.
+type Ranking = (
+    Section,
+    Reverse<usize>,
+    String,
+    Option<String>,
+    (u8, String),
+    Reverse<usize>,
+);
+
+/// Binding constants first, then the functional measurements, then the rest.
+/// Km is a substrate constant, not a potency, so it never ranks with Ki.
+pub(crate) fn type_rank(standard_type: &str) -> (u8, String) {
+    let upper = standard_type.to_ascii_uppercase();
+    let rank = match upper.as_str() {
+        "KI" => 0,
+        "KD" => 1,
+        "IC50" => 2,
+        "EC50" => 3,
+        "POTENCY" => 4,
+        "KM" => 9,
+        _ => 5,
+    };
+    (rank, upper)
+}
+
 fn build_group(
     key: GroupKey,
     records: &[&ActivityRecord],
     compound_id: &str,
+    kinds: &TargetKinds,
     filters: &Filters,
 ) -> ActivityGroup {
     let mut exact_values: Vec<f64> = Vec::new();
     let mut censored_values: Vec<CensoredValue> = Vec::new();
     let mut documents: Vec<&str> = Vec::new();
     let mut activity_ids: Vec<i64> = Vec::with_capacity(records.len());
+    let mut assay_ids: Vec<String> = Vec::new();
     let (mut n_exact, mut n_censored, mut n_unknown, mut n_missing) = (0, 0, 0, 0);
     let (mut n_flagged, mut n_duplicate, mut n_other_form) = (0, 0, 0);
+    let (mut n_inactive, mut n_without_units) = (0, 0);
+    let mut pchembl_values: Vec<f64> = Vec::new();
     let (mut left_out_flagged, mut left_out_duplicate) = (false, false);
     let mut year_min: Option<i64> = None;
     let mut year_max: Option<i64> = None;
 
     for record in records {
         activity_ids.push(record.activity_id);
+        if let Some(assay) = record.assay_chembl_id.as_deref()
+            && !assay_ids.iter().any(|seen| seen == assay)
+        {
+            assay_ids.push(assay.to_string());
+        }
         if record.data_validity_comment.is_some() {
             n_flagged += 1;
         }
@@ -563,6 +1035,13 @@ fn build_group(
         // Blank means ChEMBL does not say, which is not another form.
         if !record.molecule_chembl_id.is_empty() && record.molecule_chembl_id != compound_id {
             n_other_form += 1;
+        }
+        let inactive = is_reported_inactive(record);
+        if inactive {
+            n_inactive += 1;
+        }
+        if record.units.is_none() {
+            n_without_units += 1;
         }
         if let Some(doc) = record.document_chembl_id.as_deref()
             && !documents.contains(&doc)
@@ -575,7 +1054,11 @@ fn build_group(
         }
 
         if record.value.is_none() {
-            n_missing += 1;
+            // An inactive result is counted as the result it is, not as a
+            // value that happens to be absent.
+            if !inactive {
+                n_missing += 1;
+            }
             if record.relation.is_censored() {
                 n_censored += 1;
                 censored_values.push(CensoredValue {
@@ -591,6 +1074,9 @@ fn build_group(
                 n_exact += 1;
                 if exclusion_reason(record, filters).is_none() {
                     exact_values.extend(record.value);
+                    // ChEMBL's own pChEMBL, from the same records as the
+                    // median, and only where ChEMBL gives one.
+                    pchembl_values.extend(record.pchembl_value.filter(|value| value.is_finite()));
                 } else {
                     left_out_flagged |=
                         record.data_validity_comment.is_some() && !filters.include_validity_flagged;
@@ -627,7 +1113,13 @@ fn build_group(
         (false, false) => Some(NoSummary::NoExactValues),
     };
 
+    // pChEMBL is already a logarithm, so its median is a linear one.
+    let pchembl = ValueSummary::from_values(&pchembl_values, Scale::Linear);
+
+    let target_kind = kinds.get(&key.target.chembl_id);
     ActivityGroup {
+        section: target_kind.section(),
+        target_kind,
         key,
         summary,
         no_summary_because,
@@ -639,6 +1131,11 @@ fn build_group(
         n_validity_flagged: n_flagged,
         n_potential_duplicate: n_duplicate,
         n_other_form,
+        n_inactive,
+        n_without_units,
+        n_pchembl: pchembl_values.len(),
+        median_pchembl: pchembl.as_ref().map(|summary| summary.median),
+        confidence: None,
         validity_flagged_in_summary: filters.include_validity_flagged,
         potential_duplicates_in_summary: filters.include_potential_duplicates,
         censored_values,
@@ -648,10 +1145,16 @@ fn build_group(
             _ => None,
         },
         activity_ids,
+        assay_ids,
     }
 }
 
-fn build_notes(counts: &RecordCounts, groups: &[ActivityGroup], filters: &Filters) -> Vec<String> {
+fn build_notes(
+    counts: &RecordCounts,
+    groups: &[ActivityGroup],
+    folded: usize,
+    filters: &Filters,
+) -> Vec<String> {
     let mut notes = Vec::new();
 
     if counts.fetched == 0 {
@@ -660,14 +1163,28 @@ fn build_notes(counts: &RecordCounts, groups: &[ActivityGroup], filters: &Filter
         } else {
             // Only these types were asked for, so nothing is known about others.
             format!(
-                "ChEMBL returned no {} records for this compound. It may have other measurement types (--activity-type all), and ChEMBL matches a type's spelling exactly, case included.",
+                "ChEMBL returned no {} records for this compound. It may have other measurement types (--activity-type all).",
                 filters.activity_types.join(", ")
             )
         });
+        notes.extend(spelling_note(filters));
         return notes;
     }
     if counts.kept == 0 {
         notes.push("Every fetched record was removed by the filters above.".to_string());
+        notes.extend(spelling_note(filters));
+    }
+
+    // What kind of evidence each section holds, for the sections on show.
+    for section in Section::ALL {
+        let rows = groups.iter().filter(|g| g.section == section).count();
+        if rows > 0 {
+            notes.push(format!(
+                "{rows} row(s) under \"{}\": {}.",
+                section.heading(),
+                section.describe()
+            ));
+        }
     }
 
     let censored: usize = groups.iter().map(|g| g.n_censored).sum();
@@ -750,6 +1267,55 @@ fn build_notes(counts: &RecordCounts, groups: &[ActivityGroup], filters: &Filter
         ));
     }
 
+    let inactive: usize = groups.iter().map(|g| g.n_inactive).sum();
+    if inactive > 0 {
+        notes.push(format!(
+            "{inactive} record(s) report the compound as inactive at the concentration tested. That is a result, not a missing value, and it is counted per row."
+        ));
+    }
+
+    if folded > 0 {
+        notes.push(format!(
+            "{folded} record(s) carry no units, usually because they report an inactive result. They are counted in the row of the same target and measurement type rather than forming a row of their own."
+        ));
+    }
+
+    let biased = groups
+        .iter()
+        .filter(|g| g.median_is_from_a_minority())
+        .count();
+    if biased > 0 {
+        notes.push(format!(
+            "{biased} row(s) have a median resting on fewer than half of their records, because only the measurable values can be summarised. Such a median is biased towards potency: read it with the row's bound and inactive counts."
+        ));
+    }
+
+    let wide = groups.iter().filter(|g| g.is_too_wide()).count();
+    if wide > 0 {
+        notes.push(format!(
+            "{wide} row(s) span more than {WIDE_SPREAD:.0}-fold, or an interquartile range of more than ten-fold. A median does not stand for values that far apart; it usually means different assay formats or conditions were pooled."
+        ));
+    }
+
+    let conditions = |types: [&str; 4]| -> bool {
+        groups
+            .iter()
+            .any(|g| types.contains(&g.key.standard_type.to_ascii_uppercase().as_str()))
+    };
+    if conditions(["IC50", "EC50", "GI50", "POTENCY"]) {
+        notes.push(
+            "IC50 and EC50 depend on the assay's own conditions: for a kinase on the ATP concentration (Cheng-Prusoff), for cells on seeding density and incubation time. Numbers from different papers are therefore not directly comparable. Ki and Kd do not depend on them."
+                .to_string(),
+        );
+    }
+
+    let pchembl: usize = groups.iter().map(|g| g.n_pchembl).sum();
+    if pchembl > 0 {
+        notes.push(format!(
+            "{pchembl} record(s) carry ChEMBL's own pChEMBL value (-log10 of the molar value, so 9 is 1 nM). It is shown as ChEMBL gives it, never computed or filled in here."
+        ));
+    }
+
     let singletons = groups
         .iter()
         .filter(|g| g.summary.as_ref().is_some_and(|s| s.n == 1))
@@ -761,6 +1327,24 @@ fn build_notes(counts: &RecordCounts, groups: &[ActivityGroup], filters: &Filter
     }
 
     notes
+}
+
+/// A warning about case when a filter named a type whose spelling is not
+/// known, since ChEMBL matches `standard_type` exactly.
+fn spelling_note(filters: &Filters) -> Option<String> {
+    let unknown: Vec<&str> = filters
+        .activity_types
+        .iter()
+        .filter(|kind| !is_known_standard_type(kind))
+        .map(String::as_str)
+        .collect();
+    if unknown.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "ChEMBL matches a measurement type's spelling exactly, capital letters included, and {} was sent as typed. An empty result may be the spelling rather than an absence of data.",
+        unknown.join(", ")
+    ))
 }
 
 /// Linear-interpolation quantile (the "type 7" definition used by R and
@@ -782,6 +1366,20 @@ fn quantile(sorted: &[f64], q: f64, scale: Scale) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    /// No target type looked up, as in a run without the network.
+    fn kinds() -> TargetKinds {
+        TargetKinds::default()
+    }
+
+    /// Types for the targets a test names.
+    fn kinds_of(pairs: &[(&str, &str)]) -> TargetKinds {
+        let mut kinds = TargetKinds::default();
+        for (id, kind) in pairs {
+            kinds.insert(*id, Some(*kind));
+        }
+        kinds
+    }
+
     use super::*;
 
     #[test]
@@ -790,7 +1388,9 @@ mod tests {
             activity_types: vec!["ratio".to_string()],
             ..Filters::default()
         };
-        let notes = analyse(&[], "CHEMBL941", &limited).notes.join("\n");
+        let notes = analyse(&[], "CHEMBL941", &kinds(), &limited)
+            .notes
+            .join("\n");
         assert!(
             notes.contains("no ratio records") && notes.contains("--activity-type"),
             "{notes}"
@@ -801,11 +1401,301 @@ mod tests {
             ..Filters::default()
         };
         assert_eq!(
-            analyse(&[], "CHEMBL941", &all).notes,
+            analyse(&[], "CHEMBL941", &kinds(), &all).notes,
             ["ChEMBL returned no activity records for this compound."]
         );
     }
     use chembl_api::TargetRef;
+
+    /// A record with no value, as ChEMBL reports an inactive result.
+    fn inactive(id: i64, target: &str, comment: &str, units: Option<&str>) -> ActivityRecord {
+        ActivityRecord {
+            activity_comment: Some(comment.to_string()),
+            value: None,
+            units: units.map(str::to_string),
+            relation: Relation::parse(None),
+            ..record(id, target, "B", "IC50", "=", None)
+        }
+    }
+
+    #[test]
+    fn rows_are_sectioned_by_what_chembl_calls_the_target() {
+        let records = vec![
+            // The cell line has the most measurements, and still comes after
+            // the proteins: it is a different kind of evidence.
+            record(1, "CHEMBL385", "F", "IC50", "=", Some(100.0)),
+            record(2, "CHEMBL385", "F", "IC50", "=", Some(200.0)),
+            record(3, "CHEMBL385", "F", "IC50", "=", Some(300.0)),
+            record(4, "CHEMBL1862", "B", "IC50", "=", Some(10.0)),
+            record(5, "CHEMBL1862", "B", "Ki", "=", Some(20.0)),
+            record(6, "CHEMBL2096618", "B", "IC50", "=", Some(30.0)),
+            record(7, "CHEMBL2111414", "B", "IC50", "=", Some(40.0)),
+            record(8, "CHEMBL3879801", "U", "IC50", "=", Some(50.0)),
+            record(9, "CHEMBL9999", "B", "IC50", "=", Some(60.0)),
+        ];
+        let kinds = kinds_of(&[
+            ("CHEMBL1862", "SINGLE PROTEIN"),
+            ("CHEMBL385", "CELL-LINE"),
+            ("CHEMBL2096618", "CHIMERIC PROTEIN"),
+            ("CHEMBL2111414", "PROTEIN FAMILY"),
+            ("CHEMBL3879801", "NON-MOLECULAR"),
+        ]);
+        let analysis = analyse(&records, "CHEMBL941", &kinds, &Filters::default());
+
+        let order: Vec<(Section, &str, &str)> = analysis
+            .groups
+            .iter()
+            .map(|group| {
+                (
+                    group.section,
+                    group.key.target.chembl_id.as_str(),
+                    group.key.standard_type.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            order,
+            [
+                // Ki before IC50 for the same protein.
+                (Section::Proteins, "CHEMBL1862", "Ki"),
+                (Section::Proteins, "CHEMBL1862", "IC50"),
+                (Section::Chimeric, "CHEMBL2096618", "IC50"),
+                (Section::Families, "CHEMBL2111414", "IC50"),
+                (Section::Phenotypic, "CHEMBL385", "IC50"),
+                (Section::Unverified, "CHEMBL3879801", "IC50"),
+                // Never looked up, so never assumed to be a protein.
+                (Section::UnknownType, "CHEMBL9999", "IC50"),
+            ]
+        );
+        assert_eq!(analysis.groups[0].target_kind, TargetKind::SingleProtein);
+        assert!(analysis.groups[0].target_kind.is_one_protein());
+        assert!(!analysis.groups[4].target_kind.is_one_protein());
+
+        let notes = analysis.notes.join("\n");
+        assert!(
+            notes.contains("a cell or organism readout, not a potency at a target"),
+            "{notes}"
+        );
+        assert!(
+            notes.contains("the target type was not looked up"),
+            "{notes}"
+        );
+    }
+
+    #[test]
+    fn an_inactive_comment_is_a_result_not_a_missing_value() {
+        let records = vec![
+            record(1, "CHEMBL1862", "B", "IC50", "=", Some(10.0)),
+            inactive(2, "CHEMBL1862", "Inactive", Some("nM")),
+            inactive(3, "CHEMBL1862", "Inhibition < 50% @ 10 uM", Some("nM")),
+            inactive(4, "CHEMBL1862", "not active", Some("nM")),
+            // Not a negative result: nobody measured it.
+            inactive(5, "CHEMBL1862", "Not Determined", Some("nM")),
+        ];
+        let analysis = analyse(&records, "CHEMBL941", &kinds(), &Filters::default());
+        let group = &analysis.groups[0];
+
+        assert_eq!(group.n_records, 5);
+        assert_eq!(
+            group.n_inactive, 3,
+            "inactive, inhibition < 50%, not active"
+        );
+        assert_eq!(group.n_missing_value, 1, "only the undetermined one");
+        assert_eq!(group.summary.as_ref().expect("a median").n, 1);
+        assert!(
+            group
+                .missing_note()
+                .expect("a note")
+                .contains("3 reported inactive")
+        );
+
+        let notes = analysis.notes.join("\n");
+        assert!(notes.contains("report the compound as inactive"), "{notes}");
+    }
+
+    #[test]
+    fn a_median_from_a_minority_of_the_records_says_so() {
+        let bounded = |id: i64| record(id, "CHEMBL1862", "B", "IC50", ">", Some(10_000.0));
+        // Two of five measurable: a minority.
+        let minority = vec![
+            record(1, "CHEMBL1862", "B", "IC50", "=", Some(10.0)),
+            record(2, "CHEMBL1862", "B", "IC50", "=", Some(20.0)),
+            bounded(3),
+            bounded(4),
+            bounded(5),
+        ];
+        let analysis = analyse(&minority, "CHEMBL941", &kinds(), &Filters::default());
+        assert!(analysis.groups[0].median_is_from_a_minority());
+        assert!(analysis.notes.join("\n").contains("biased towards potency"),);
+
+        // Three of five: not a minority, so no warning.
+        let majority = vec![
+            record(1, "CHEMBL1862", "B", "IC50", "=", Some(10.0)),
+            record(2, "CHEMBL1862", "B", "IC50", "=", Some(20.0)),
+            record(3, "CHEMBL1862", "B", "IC50", "=", Some(30.0)),
+            bounded(4),
+            bounded(5),
+        ];
+        let analysis = analyse(&majority, "CHEMBL941", &kinds(), &Filters::default());
+        assert!(!analysis.groups[0].median_is_from_a_minority());
+        assert!(!analysis.notes.join("\n").contains("biased towards potency"),);
+    }
+
+    #[test]
+    fn a_row_spread_wider_than_a_hundredfold_is_marked_at_the_boundary() {
+        let spread = |max: f64| {
+            vec![
+                record(1, "CHEMBL1862", "B", "IC50", "=", Some(10.0)),
+                record(2, "CHEMBL1862", "B", "IC50", "=", Some(30.0)),
+                record(3, "CHEMBL1862", "B", "IC50", "=", Some(100.0)),
+                record(4, "CHEMBL1862", "B", "IC50", "=", Some(max)),
+            ]
+        };
+        // Exactly 100-fold is not yet too wide.
+        let edge = analyse(&spread(1_000.0), "CHEMBL941", &kinds(), &Filters::default());
+        assert_eq!(
+            edge.groups[0]
+                .summary
+                .as_ref()
+                .expect("a median")
+                .fold_range(),
+            Some(100.0)
+        );
+        assert!(!edge.groups[0].is_too_wide());
+
+        let wider = analyse(&spread(1_001.0), "CHEMBL941", &kinds(), &Filters::default());
+        assert!(wider.groups[0].is_too_wide());
+        // The row is still reported in full.
+        let summary = wider.groups[0].summary.as_ref().expect("a median");
+        assert_eq!(summary.n, 4);
+        assert!(summary.min > 0.0 && summary.max > summary.min);
+        assert!(
+            wider
+                .notes
+                .join("\n")
+                .contains("assay formats or conditions were pooled")
+        );
+    }
+
+    #[test]
+    fn records_without_units_do_not_form_a_row_of_their_own() {
+        let records = vec![
+            record(1, "CHEMBL1862", "B", "IC50", "=", Some(10.0)),
+            record(2, "CHEMBL1862", "B", "IC50", "=", Some(20.0)),
+            inactive(3, "CHEMBL1862", "Inactive", None),
+            inactive(4, "CHEMBL1862", "Inhibition < 50% @ 10 uM", None),
+        ];
+        let analysis = analyse(&records, "CHEMBL941", &kinds(), &Filters::default());
+
+        assert_eq!(analysis.groups.len(), 1, "no separate unit-less row");
+        assert_eq!(analysis.targets(), 1);
+        let group = &analysis.groups[0];
+        assert_eq!(group.key.units.as_deref(), Some("nM"));
+        assert_eq!(group.n_records, 4);
+        assert_eq!(group.n_without_units, 2);
+        assert_eq!(group.n_inactive, 2);
+        assert_eq!(group.summary.as_ref().expect("a median").n, 2);
+        assert!(
+            analysis
+                .notes
+                .join("\n")
+                .contains("rather than forming a row of their own")
+        );
+
+        // With two candidate units, which row they belong to would be a
+        // guess, so they stay apart.
+        let mut ambiguous = records.clone();
+        ambiguous.push(ActivityRecord {
+            units: Some("uM".to_string()),
+            ..record(5, "CHEMBL1862", "B", "IC50", "=", Some(1.0))
+        });
+        let analysis = analyse(&ambiguous, "CHEMBL941", &kinds(), &Filters::default());
+        assert_eq!(analysis.groups.len(), 3);
+        assert!(
+            analysis
+                .groups
+                .iter()
+                .any(|group| group.key.units.is_none() && group.n_records == 2)
+        );
+    }
+
+    #[test]
+    fn a_type_chembl_may_spell_differently_is_pointed_out_when_nothing_comes_back() {
+        let unknown = Filters {
+            activity_types: vec!["residual activity".to_string()],
+            ..Filters::default()
+        };
+        let notes = analyse(&[], "CHEMBL941", &kinds(), &unknown)
+            .notes
+            .join("\n");
+        assert!(
+            notes.contains("ChEMBL matches a measurement type's spelling exactly"),
+            "{notes}"
+        );
+
+        // A type whose spelling is known gives no such excuse.
+        let known = Filters {
+            activity_types: vec!["gi50".to_string()],
+            ..Filters::default()
+        };
+        let notes = analyse(&[], "CHEMBL941", &kinds(), &known).notes.join("\n");
+        assert!(!notes.contains("spelling exactly"), "{notes}");
+    }
+
+    #[test]
+    fn chembls_own_pchembl_is_reported_and_never_computed() {
+        let with_pchembl = |id: i64, value: f64, pchembl: Option<f64>| ActivityRecord {
+            pchembl_value: pchembl,
+            ..record(id, "CHEMBL1862", "B", "IC50", "=", Some(value))
+        };
+        let records = vec![
+            with_pchembl(1, 10.0, Some(8.0)),
+            with_pchembl(2, 20.0, Some(7.7)),
+            // ChEMBL gives none for this one; nothing is filled in.
+            with_pchembl(3, 30.0, None),
+            // Excluded from the median, so excluded from the pChEMBL too.
+            ActivityRecord {
+                potential_duplicate: true,
+                pchembl_value: Some(5.0),
+                ..record(4, "CHEMBL1862", "B", "IC50", "=", Some(10_000.0))
+            },
+        ];
+        let group = &analyse(&records, "CHEMBL941", &kinds(), &Filters::default()).groups[0];
+        assert_eq!(group.n_pchembl, 2);
+        assert_eq!(group.median_pchembl, Some(7.85));
+
+        let none = &analyse(
+            &[with_pchembl(4, 10.0, None)],
+            "CHEMBL941",
+            &kinds(),
+            &Filters::default(),
+        )
+        .groups[0];
+        assert_eq!(none.n_pchembl, 0);
+        assert_eq!(none.median_pchembl, None);
+    }
+
+    #[test]
+    fn km_is_never_ranked_with_the_binding_constants() {
+        assert!(type_rank("Ki") < type_rank("IC50"));
+        assert!(type_rank("Kd") < type_rank("IC50"));
+        assert!(type_rank("Km") > type_rank("IC50"));
+        assert!(type_rank("Km") > type_rank("Potency"));
+    }
+
+    #[test]
+    fn a_confidence_summary_reports_the_lowest_and_the_unknown() {
+        let summary = ConfidenceSummary::from_scores(&[9, 4, 1], 2);
+        assert_eq!(summary.lowest, Some(1));
+        assert_eq!(summary.median, Some(4));
+        assert_eq!(summary.n_assays, 3);
+        assert_eq!(summary.n_unknown, 2, "unknown is not a low score");
+        assert_eq!(summary.describe(), "ChEMBL confidence 1-4 of 9");
+
+        let unknown = ConfidenceSummary::from_scores(&[], 3);
+        assert_eq!(unknown.lowest, None);
+        assert_eq!(unknown.describe(), "ChEMBL confidence not known");
+    }
 
     fn record(
         id: i64,
@@ -870,7 +1760,7 @@ mod tests {
             mutant(6, " ", 3.0),
             mutant(7, "UNDEFINED MUTATION", 50.0),
         ];
-        let analysis = analyse(&records, "CHEMBL941", &Filters::default());
+        let analysis = analyse(&records, "CHEMBL941", &kinds(), &Filters::default());
         let median = |variant: Option<&str>| {
             analysis
                 .groups
@@ -899,7 +1789,7 @@ mod tests {
             record(1, "CHEMBL1862", "B", "IC50", "=", Some(10.0)),
             record(2, "CHEMBL1862", "F", "IC50", "=", Some(1000.0)),
         ];
-        let analysis = analyse(&records, "CHEMBL941", &Filters::default());
+        let analysis = analyse(&records, "CHEMBL941", &kinds(), &Filters::default());
         assert_eq!(
             analysis.groups.len(),
             2,
@@ -918,7 +1808,7 @@ mod tests {
             record(3, "CHEMBL1862", "B", "IC50", "=", Some(30.0)),
             record(4, "CHEMBL1862", "B", "EC50", "=", Some(40.0)),
         ];
-        let analysis = analyse(&records, "CHEMBL941", &Filters::default());
+        let analysis = analyse(&records, "CHEMBL941", &kinds(), &Filters::default());
         assert_eq!(analysis.groups.len(), 4);
         let types: Vec<&str> = analysis
             .groups
@@ -935,7 +1825,7 @@ mod tests {
         let mut other = record(2, "CHEMBL1862", "B", "IC50", "=", Some(0.5));
         other.units = Some("ug.mL-1".to_string());
         let records = vec![record(1, "CHEMBL1862", "B", "IC50", "=", Some(10.0)), other];
-        let analysis = analyse(&records, "CHEMBL941", &Filters::default());
+        let analysis = analyse(&records, "CHEMBL941", &kinds(), &Filters::default());
         assert_eq!(analysis.groups.len(), 2, "nM and ug/mL must not be pooled");
     }
 
@@ -949,7 +1839,7 @@ mod tests {
             activity_types: Vec::new(),
             ..Filters::default()
         };
-        let mut types: Vec<String> = analyse(&records, "CHEMBL941", &all)
+        let mut types: Vec<String> = analyse(&records, "CHEMBL941", &kinds(), &all)
             .groups
             .into_iter()
             .map(|group| group.key.standard_type)
@@ -966,7 +1856,7 @@ mod tests {
             record(3, "CHEMBL1862", "B", "IC50", "<", Some(1.0)),
             record(4, "CHEMBL1862", "B", "IC50", ">=", Some(50_000.0)),
         ];
-        let analysis = analyse(&records, "CHEMBL941", &Filters::default());
+        let analysis = analyse(&records, "CHEMBL941", &kinds(), &Filters::default());
         let group = &analysis.groups[0];
         assert_eq!(group.n_records, 4);
         assert_eq!(group.n_exact, 1);
@@ -986,6 +1876,7 @@ mod tests {
         let dropped = analyse(
             &records,
             "CHEMBL941",
+            &kinds(),
             &Filters {
                 censored: CensoredPolicy::Drop,
                 ..Filters::default()
@@ -998,6 +1889,7 @@ mod tests {
         let only = analyse(
             &records,
             "CHEMBL941",
+            &kinds(),
             &Filters {
                 censored: CensoredPolicy::Only,
                 ..Filters::default()
@@ -1015,7 +1907,7 @@ mod tests {
             record(2, "CHEMBL1862", "B", "IC50", "=", None),
             record(3, "CHEMBL1862", "B", "IC50", "", None),
         ];
-        let analysis = analyse(&records, "CHEMBL941", &Filters::default());
+        let analysis = analyse(&records, "CHEMBL941", &kinds(), &Filters::default());
         let group = &analysis.groups[0];
         assert_eq!(group.n_missing_value, 2);
         assert_eq!(group.summary.as_ref().map(|s| s.n), Some(1));
@@ -1044,7 +1936,7 @@ mod tests {
         }
         records.push(record(99, "CHEMBL2", "B", "Ki", "=", Some(7.0)));
 
-        let analysis = analyse(&records, "CHEMBL941", &Filters::default());
+        let analysis = analyse(&records, "CHEMBL941", &kinds(), &Filters::default());
         let many = analysis
             .groups
             .iter()
@@ -1078,7 +1970,7 @@ mod tests {
             flagged,
         ];
 
-        let default = analyse(&records, "CHEMBL941", &Filters::default());
+        let default = analyse(&records, "CHEMBL941", &kinds(), &Filters::default());
         let group = &default.groups[0];
         assert_eq!(group.n_exact, 2, "the record is still counted");
         assert_eq!(group.n_validity_flagged, 1);
@@ -1087,6 +1979,7 @@ mod tests {
         let included = analyse(
             &records,
             "CHEMBL941",
+            &kinds(),
             &Filters {
                 include_validity_flagged: true,
                 ..Filters::default()
@@ -1105,7 +1998,7 @@ mod tests {
             record(1, "CHEMBL1862", "B", "Ki", "=", Some(10.0)),
             duplicate,
         ];
-        let default = analyse(&records, "CHEMBL941", &Filters::default());
+        let default = analyse(&records, "CHEMBL941", &kinds(), &Filters::default());
         let group = &default.groups[0];
         assert_eq!((group.n_records, group.n_potential_duplicate), (2, 1));
         assert_eq!(default.counts.kept, 2, "it is still on show");
@@ -1121,7 +2014,7 @@ mod tests {
             ..Filters::default()
         };
         assert_eq!(exclusion_reason(&records[1], &included), None);
-        let included = analyse(&records, "CHEMBL941", &included);
+        let included = analyse(&records, "CHEMBL941", &kinds(), &included);
         assert_eq!(included.groups[0].summary.as_ref().map(|s| s.n), Some(2));
     }
 
@@ -1145,7 +2038,7 @@ mod tests {
             ),
             (vec![bound()], NoSummary::NoExactValues),
         ] {
-            let analysis = analyse(&records, "CHEMBL941", &Filters::default());
+            let analysis = analyse(&records, "CHEMBL941", &kinds(), &Filters::default());
             let group = &analysis.groups[0];
             assert!(group.summary.is_none());
             assert_eq!(group.no_summary_because, Some(why));
@@ -1153,6 +2046,7 @@ mod tests {
         let analysis = analyse(
             &[record(1, "CHEMBL1862", "B", "Ki", "=", Some(10.0))],
             "CHEMBL941",
+            &kinds(),
             &Filters::default(),
         );
         assert_eq!(analysis.groups[0].no_summary_because, None);
@@ -1171,7 +2065,7 @@ mod tests {
             activity_types: Vec::new(),
             ..Filters::default()
         };
-        let analysis = analyse(&records, "CHEMBL941", &all);
+        let analysis = analyse(&records, "CHEMBL941", &kinds(), &all);
         analysis.groups[0].summary.clone().expect("summary")
     }
 
@@ -1219,7 +2113,7 @@ mod tests {
                     Some(values[id as usize - 1]),
                 )
             });
-            analyse(&records, "CHEMBL941", &Filters::default())
+            analyse(&records, "CHEMBL941", &kinds(), &Filters::default())
                 .notes
                 .join("\n")
         };
@@ -1240,7 +2134,7 @@ mod tests {
         // The blank one does not say which form it was, so it is not claimed.
         let records = vec![form(1, "CHEMBL941"), form(2, "CHEMBL1642"), form(3, "")];
         let count = |compound: &str| {
-            analyse(&records, compound, &Filters::default()).groups[0].n_other_form
+            analyse(&records, compound, &kinds(), &Filters::default()).groups[0].n_other_form
         };
         assert_eq!(count("CHEMBL941"), 1);
         assert_eq!(count("CHEMBL1642"), 1);
@@ -1260,7 +2154,7 @@ mod tests {
             record(4, "CHEMBL2", "B", "Ki", "=", Some(50.0)),
             record(5, "CHEMBL2", "B", "Ki", "=", Some(60.0)),
         ];
-        let analysis = analyse(&records, "CHEMBL941", &Filters::default());
+        let analysis = analyse(&records, "CHEMBL941", &kinds(), &Filters::default());
         let shown: Vec<usize> = analysis
             .groups
             .iter()
@@ -1285,6 +2179,7 @@ mod tests {
         let analysis = analyse(
             &records,
             "CHEMBL941",
+            &kinds(),
             &Filters {
                 organism: Some("homo sapiens".to_string()),
                 assay_types: vec![AssayType::Binding],

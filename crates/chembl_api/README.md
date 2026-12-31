@@ -35,16 +35,25 @@ fn main() -> Result<(), ApiError> {
 }
 ```
 
-Also available: `status`, `molecule_by_id`, `molecules_by_name`, `target_by_id`
-and `target_detail`, which returns a target's UniProt accessions.
+Also available: `status`, `molecule_by_id`, `molecules_by_name`, `target_by_id`,
+`target_detail`, which returns a target's UniProt accessions, and `targets` and
+`assays`, which look up many IDs at once for `target_type` and ChEMBL's assay
+confidence score.
 
 ## Notes
 
 - Some values are bounds (`>` or `<`). Check `has_exact_value()` before doing
   arithmetic.
 - Never pool Ki, Kd, IC50 and EC50, or different units, assay types or mutants.
-- Measurement types are case-sensitive. Only Ki, Kd, IC50, EC50 and Potency are
-  corrected for you.
+- Measurement types are case-sensitive. `canonical_standard_type` corrects the
+  common ones (Ki, IC50, GI50, MIC, Km and others); anything else is sent as
+  typed, so an empty result may be the spelling.
+- A target's `target_type` says what the record measures. Only `SINGLE PROTEIN`
+  and `PROTEIN COMPLEX` are a potency at a named protein; `CELL-LINE` and
+  `ORGANISM` are phenotypic readouts.
+- `activity_comment` can report an inactive result with no value at all. That is
+  a result, not missing data.
+- `pchembl_value` is ChEMBL's own; do not compute your own from a bound.
 - `activities` includes a parent compound's salts. `molecule_chembl_id` is the
   form that was tested.
 - `assay_variant_mutation` names the mutant used, such as `T315I`.

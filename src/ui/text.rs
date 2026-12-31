@@ -2,9 +2,12 @@
 
 use std::fmt;
 
-use crate::analysis::{ActivityGroup, CensoredPolicy, Filters, GroupRecord, group_records};
+use crate::analysis::{
+    ActivityGroup, CensoredPolicy, Filters, GroupRecord, Section, group_records,
+    is_reported_inactive,
+};
 use crate::app::{DataSource, Report};
-use crate::ui::{RenderOptions, exact_value, target_label};
+use crate::ui::{RenderOptions, exact_value, shown_rows, target_label};
 use crate::util::{
     canonical_activity_type, format_age, format_property, format_utc, format_value, printable,
     truncate,
@@ -227,40 +230,83 @@ fn render_groups(out: &mut Page, report: &Report, options: &RenderOptions) {
         out,
         "MEDIAN and IQR use a log scale for concentrations, and a linear one for everything else."
     );
-    out.blank_line();
+    let _ = writeln!(
+        out,
+        "Rows are grouped by what ChEMBL calls the target, most interpretable first; --limit applies to each section."
+    );
+    let _ = writeln!(
+        out,
+        "pCHEMBL, where ChEMBL gives one, is ChEMBL's own value (-log10 molar, so 9 is 1 nM), never computed here."
+    );
 
-    let shown = groups.len().min(options.limit.max(1));
-    let rows = &groups[..shown];
+    // One set of widths for the whole table, so the sections line up.
+    let per_section = options.limit.max(1);
+    let shown: Vec<&ActivityGroup> = shown_rows(groups, per_section)
+        .into_iter()
+        .filter_map(|row| groups.get(row))
+        .collect();
+    let cells: Vec<[String; COLUMNS]> = shown.iter().map(|group| row_cells(group)).collect();
+    // These columns cost width, so each appears only when there is something
+    // to put in it.
+    let optional = Optional {
+        pchembl: shown.iter().any(|group| group.median_pchembl.is_some()),
+        confidence: shown.iter().any(|group| group.confidence.is_some()),
+    };
+    let widths = column_widths(&cells, options.width, optional);
 
-    let cells: Vec<[String; COLUMNS]> = rows.iter().map(row_cells).collect();
-    let widths = column_widths(&cells, options.width);
-    push_row(out, &HEADINGS.map(str::to_string), &widths);
-    for (group, mut row) in rows.iter().zip(cells) {
-        row[TARGET] = target_label(&group.key, widths[TARGET]);
-        row[ORGANISM] = truncate(&row[ORGANISM], widths[ORGANISM]);
-        push_row(out, &row, &widths);
-    }
-
-    if groups.len() > shown {
-        let _ = writeln!(
-            out,
-            "… {} more group(s) not shown (--limit {}).",
-            groups.len() - shown,
-            groups.len()
-        );
+    for section in Section::ALL {
+        let in_section: Vec<(&&ActivityGroup, &[String; COLUMNS])> = shown
+            .iter()
+            .zip(&cells)
+            .filter(|(group, _)| group.section == section)
+            .collect();
+        if in_section.is_empty() {
+            continue;
+        }
+        out.blank_line();
+        let _ = writeln!(out, "{}: {}", section.heading(), section.describe());
+        push_row(out, &HEADINGS.map(str::to_string), &widths, optional);
+        for (group, cells) in in_section {
+            let mut row = cells.clone();
+            row[TARGET] = target_label(&group.key, widths[TARGET]);
+            row[ORGANISM] = truncate(&row[ORGANISM], widths[ORGANISM]);
+            push_row(out, &row, &widths, optional);
+        }
+        let total = groups.iter().filter(|g| g.section == section).count();
+        if total > per_section {
+            let _ = writeln!(
+                out,
+                "… {} more row(s) in this section (--limit {per_section}).",
+                total - per_section
+            );
+        }
     }
 
     out.blank_line();
     let _ = writeln!(
         out,
-        "FLAGS  >n censored records · ?n relation missing or approximate (~) · ∅n no value recorded · !n ChEMBL data-validity warning · ×n potential duplicate · &n measured on another form, such as a salt"
+        "FLAGS  >n censored records · ?n relation missing or approximate (~) · ∅n no value recorded · ¬n reported inactive at the concentration tested · !n ChEMBL data-validity warning · ×n potential duplicate · &n measured on another form, such as a salt"
     );
+    let _ = writeln!(
+        out,
+        "       ½ median from the measurable minority, so biased towards potency · ↔ values too widely spread for a median"
+    );
+    if optional.confidence {
+        let _ = writeln!(
+            out,
+            "CONF   ChEMBL's own confidence that the assays behind the row measure the named target, lowest-median of 9; ? when ChEMBL gives none"
+        );
+    }
 }
 
-const COLUMNS: usize = 11;
+const COLUMNS: usize = 13;
 const TARGET: usize = 0;
 const ORGANISM: usize = 2;
-const FLAGS: usize = 10;
+/// Left out of the table when no row has a value.
+const PCHEMBL: usize = 8;
+/// Left out unless --assay-confidence asked for it.
+const CONFIDENCE: usize = 11;
+const FLAGS: usize = 12;
 /// The columns from here up to FLAGS hold numbers, aligned to the right.
 const FIRST_NUMBER: usize = 6;
 const HEADINGS: [&str; COLUMNS] = [
@@ -272,12 +318,14 @@ const HEADINGS: [&str; COLUMNS] = [
     "UNIT",
     "N",
     "MEDIAN",
+    "pCHEMBL",
     "IQR (Q1–Q3)",
     "RANGE (min–max)",
+    "CONF",
     "FLAGS",
 ];
 /// Widths used when there is room. The names take what they need, up to this.
-const FULL_WIDTHS: [usize; COLUMNS] = [34, 14, 18, 5, 6, 6, 4, 10, 21, 21, 0];
+const FULL_WIDTHS: [usize; COLUMNS] = [34, 14, 18, 5, 6, 6, 4, 10, 7, 21, 21, 5, 0];
 /// Names are not shortened below this; a narrower terminal wraps the lines.
 const SHORTEST_TARGET: usize = 16;
 const SHORTEST_ORGANISM: usize = 8;
@@ -316,8 +364,20 @@ fn row_cells(group: &ActivityGroup) -> [String; COLUMNS] {
         truncate(key.units.as_deref().unwrap_or("none"), 6),
         n,
         median,
+        group
+            .median_pchembl
+            .map(|value| format!("{value:.2}"))
+            .unwrap_or_else(|| "—".to_string()),
         iqr,
         range,
+        match &group.confidence {
+            Some(confidence) => match (confidence.lowest, confidence.median) {
+                (Some(lowest), Some(median)) if lowest != median => format!("{lowest}-{median}"),
+                (Some(lowest), _) => lowest.to_string(),
+                _ => "?".to_string(),
+            },
+            None => "—".to_string(),
+        },
         flags(group),
     ]
 }
@@ -325,7 +385,34 @@ fn row_cells(group: &ActivityGroup) -> [String; COLUMNS] {
 /// The usual widths, or narrower ones when the table would not fit `limit`.
 /// Padding goes first, then the organism and the target are shortened.
 /// Numbers and IDs never are.
-fn column_widths(cells: &[[String; COLUMNS]], limit: Option<usize>) -> [usize; COLUMNS] {
+/// Which of the columns that are not always useful are on show.
+#[derive(Debug, Clone, Copy)]
+struct Optional {
+    pchembl: bool,
+    confidence: bool,
+}
+
+impl Optional {
+    /// Whether this column is printed at all.
+    fn shows(self, column: usize) -> bool {
+        match column {
+            PCHEMBL => self.pchembl,
+            CONFIDENCE => self.confidence,
+            _ => true,
+        }
+    }
+
+    /// How many columns the table holds.
+    fn count(self) -> usize {
+        COLUMNS - usize::from(!self.pchembl) - usize::from(!self.confidence)
+    }
+}
+
+fn column_widths(
+    cells: &[[String; COLUMNS]],
+    limit: Option<usize>,
+    optional: Optional,
+) -> [usize; COLUMNS] {
     let content: [usize; COLUMNS] = std::array::from_fn(|column| {
         cells
             .iter()
@@ -339,13 +426,22 @@ fn column_widths(cells: &[[String; COLUMNS]], limit: Option<usize>) -> [usize; C
         widths[column] = content[column].min(FULL_WIDTHS[column]);
     }
 
+    for column in [PCHEMBL, CONFIDENCE] {
+        if !optional.shows(column) {
+            widths[column] = 0;
+        }
+    }
+    let columns = optional.count();
     let line = |widths: &[usize; COLUMNS]| {
-        widths[..FLAGS].iter().sum::<usize>() + content[FLAGS] + 2 * (COLUMNS - 1)
+        widths[..FLAGS].iter().sum::<usize>() + content[FLAGS] + 2 * (columns - 1)
     };
     let Some(limit) = limit.filter(|&limit| line(&widths) > limit) else {
         return widths;
     };
     for column in 0..FLAGS {
+        if !optional.shows(column) {
+            continue;
+        }
         widths[column] = widths[column].min(content[column]);
     }
     for (column, shortest) in [(ORGANISM, SHORTEST_ORGANISM), (TARGET, SHORTEST_TARGET)] {
@@ -356,8 +452,16 @@ fn column_widths(cells: &[[String; COLUMNS]], limit: Option<usize>) -> [usize; C
     widths
 }
 
-fn push_row(out: &mut Page, cells: &[String; COLUMNS], widths: &[usize; COLUMNS]) {
+fn push_row(
+    out: &mut Page,
+    cells: &[String; COLUMNS],
+    widths: &[usize; COLUMNS],
+    optional: Optional,
+) {
     for (column, (cell, &width)) in cells.iter().zip(widths).enumerate() {
+        if !optional.shows(column) {
+            continue;
+        }
         let _ = match column {
             FLAGS => writeln!(out, "{cell}"),
             FIRST_NUMBER.. => write!(out, "{cell:>width$}  "),
@@ -378,6 +482,9 @@ pub(crate) fn flags(group: &ActivityGroup) -> String {
     if group.n_missing_value > 0 {
         parts.push(format!("∅{}", group.n_missing_value));
     }
+    if group.n_inactive > 0 {
+        parts.push(format!("¬{}", group.n_inactive));
+    }
     if group.n_validity_flagged > 0 {
         parts.push(format!("!{}", group.n_validity_flagged));
     }
@@ -386,6 +493,12 @@ pub(crate) fn flags(group: &ActivityGroup) -> String {
     }
     if group.n_other_form > 0 {
         parts.push(format!("&{}", group.n_other_form));
+    }
+    if group.median_is_from_a_minority() {
+        parts.push("½".to_string());
+    }
+    if group.is_too_wide() {
+        parts.push("↔".to_string());
     }
     parts.join(" ")
 }
@@ -404,14 +517,18 @@ fn render_records(out: &mut Page, report: &Report, options: &RenderOptions) {
     out.blank_line();
     let _ = writeln!(out, "Individual records (the measurements themselves)");
 
-    let shown_groups = report.analysis.groups.len().min(options.limit.max(1));
-    for group in &report.analysis.groups[..shown_groups] {
+    let shown = shown_rows(&report.analysis.groups, options.limit);
+    for group in shown
+        .into_iter()
+        .filter_map(|row| report.analysis.groups.get(row))
+    {
         out.blank_line();
         let _ = writeln!(
             out,
-            "  {} [{}] · assay {} · {} · {}",
+            "  {} [{}] · {} · assay {} · {} · {}",
             target_label(&group.key, usize::MAX),
             group.key.target.chembl_id,
+            group.target_kind.label(),
             group.key.assay_type,
             canonical_activity_type(&group.key.standard_type),
             group.key.units.as_deref().unwrap_or("no units")
@@ -455,8 +572,12 @@ fn record_line(row: &GroupRecord<'_>) -> String {
             form => format!("tested as {form}"),
         },
     ];
+    if is_reported_inactive(record) {
+        parts.push("ChEMBL reports it inactive".to_string());
+    }
     if let Some(pchembl) = record.pchembl_value {
-        parts.push(format!("pChEMBL {pchembl}"));
+        // ChEMBL's own value; never computed here.
+        parts.push(format!("pChEMBL {pchembl} (from ChEMBL)"));
     }
     if let Some(reason) = row.excluded {
         parts.push(format!("left out: {reason}"));
@@ -487,6 +608,10 @@ fn trim_phase(phase: f64) -> String {
 
 #[cfg(test)]
 mod tests {
+    fn kinds() -> crate::analysis::TargetKinds {
+        crate::analysis::TargetKinds::default()
+    }
+
     use super::*;
     use crate::analysis::{Analysis, analyse};
     use crate::app::{FetchInfo, Provenance};
@@ -522,9 +647,10 @@ mod tests {
     }
 
     fn report_from(records: Vec<ActivityRecord>) -> Report {
-        let analysis: Analysis = analyse(&records, "CHEMBL941", &Filters::default());
+        let analysis: Analysis = analyse(&records, "CHEMBL941", &kinds(), &Filters::default());
         assert_eq!(analysis.counts.fetched, records.len());
         Report {
+            target_kinds: kinds(),
             query: "imatinib".to_string(),
             compound: Compound {
                 chembl_id: "CHEMBL941".to_string(),
@@ -643,7 +769,7 @@ mod tests {
         };
         let text = render(&report_from(records), &options);
         for expected in [
-            "= 43.65158 nM · 2003 · activity 101 · assay CHEMBL846551 · tested as CHEMBL1642 · pChEMBL 7.36\n",
+            "= 43.65158 nM · 2003 · activity 101 · assay CHEMBL846551 · tested as CHEMBL1642 · pChEMBL 7.36 (from ChEMBL)\n",
             "= 50 nM · 2003 · activity 102 · assay not recorded · tested as CHEMBL941 · left out: potential duplicate\n",
             "no value · year not recorded · activity 103 · assay not recorded · tested form not recorded · left out: no value recorded\n",
             "> 10000 nM · 2003 · activity 104 · assay not recorded · tested as CHEMBL941 · left out: a bound, not an exact value\n",
@@ -720,6 +846,107 @@ mod tests {
             record.target.organism = Some("Rattus norvegicus".to_string());
         }
         report_from(records)
+    }
+
+    #[test]
+    fn the_table_is_split_into_sections_a_reader_can_tell_apart() {
+        let mut records = vec![record(1, "=", Some(10.0)), record(2, "=", Some(20.0))];
+        for id in 3..=6 {
+            let mut cell = record(id, "=", Some(100.0 * id as f64));
+            cell.target = TargetRef {
+                chembl_id: "CHEMBL385".to_string(),
+                pref_name: Some("K562".to_string()),
+                organism: Some("Homo sapiens".to_string()),
+            };
+            records.push(cell);
+        }
+        let analysis = analyse(
+            &records,
+            "CHEMBL941",
+            &{
+                let mut kinds = crate::analysis::TargetKinds::default();
+                kinds.insert("CHEMBL1862", Some("SINGLE PROTEIN"));
+                kinds.insert("CHEMBL385", Some("CELL-LINE"));
+                kinds
+            },
+            &Filters::default(),
+        );
+        let mut report = report_from(records);
+        report.analysis = analysis;
+        let text = render(&report, &RenderOptions::default());
+
+        let proteins = text
+            .find("Single proteins and complexes: potency at the named protein")
+            .expect("a protein heading");
+        let cells = text
+            .find("Cells, organisms and tissue: a cell or organism readout")
+            .expect("a cell heading");
+        assert!(proteins < cells, "proteins come first:\n{text}");
+        // The cell line has more records, and is still below the protein.
+        assert!(
+            text.find("K562").expect("the cell row") > text.find("ABL1").expect("the protein row"),
+            "{text}"
+        );
+        assert!(text.contains("--limit applies to each section"), "{text}");
+    }
+
+    #[test]
+    fn a_row_says_in_the_table_when_its_median_is_not_to_be_trusted() {
+        let mut records = vec![
+            record(1, "=", Some(1.0)),
+            record(2, "=", Some(1_000.0)),
+            record(3, ">", Some(10_000.0)),
+            record(4, ">", Some(10_000.0)),
+        ];
+        records.push(ActivityRecord {
+            activity_comment: Some("Inactive".to_string()),
+            value: None,
+            relation: Relation::parse(None),
+            ..record(5, "=", None)
+        });
+        let text = render(&report_from(records), &RenderOptions::default());
+        let row = text
+            .lines()
+            .find(|line| line.contains("ABL1"))
+            .expect("the row");
+        assert!(row.contains('½'), "the biased median is marked: {row}");
+        assert!(row.contains('↔'), "the wide spread is marked: {row}");
+        assert!(row.contains("¬1"), "the inactive record is counted: {row}");
+        assert!(
+            text.contains("½ median from the measurable minority"),
+            "the legend explains it:\n{text}"
+        );
+        assert!(text.contains("¬n reported inactive"), "{text}");
+    }
+
+    #[test]
+    fn the_confidence_column_is_there_only_when_it_was_asked_for() {
+        let mut report = report_from(vec![record(1, "=", Some(10.0))]);
+        let plain = render(&report, &RenderOptions::default());
+        assert!(!plain.contains("CONF"), "off by default:\n{plain}");
+
+        report.analysis.groups[0].confidence =
+            Some(crate::analysis::ConfidenceSummary::from_scores(&[4, 9], 1));
+        let text = render(&report, &RenderOptions::default());
+        let row = text
+            .lines()
+            .find(|line| line.contains("ABL1"))
+            .expect("the row");
+        assert!(row.contains("4-9"), "lowest and median: {row}");
+        assert!(
+            text.contains("CONF   ChEMBL's own confidence"),
+            "the legend explains it:\n{text}"
+        );
+
+        // A score ChEMBL does not give is shown as unknown, not as a low one.
+        report.analysis.groups[0].confidence =
+            Some(crate::analysis::ConfidenceSummary::from_scores(&[], 2));
+        let text = render(&report, &RenderOptions::default());
+        let row = text
+            .lines()
+            .find(|line| line.contains("ABL1"))
+            .expect("the row");
+        assert!(row.contains('?'), "{row}");
     }
 
     fn table(report: &Report, width: Option<usize>) -> Vec<String> {

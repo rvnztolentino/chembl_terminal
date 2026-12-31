@@ -270,6 +270,22 @@ pub fn fixture_reply(target: &str) -> Reply {
         }
         return Reply::json(fixture("molecule_by_name_none.json"));
     }
+    if path.ends_with("/target.json") {
+        return Reply::json(batch_reply(
+            "targets",
+            "target_chembl_id",
+            "target_batch.json",
+            query,
+        ));
+    }
+    if path.ends_with("/assay.json") {
+        return Reply::json(batch_reply(
+            "assays",
+            "assay_chembl_id",
+            "assay_batch.json",
+            query,
+        ));
+    }
     if path.ends_with("/activity.json") {
         let offset: usize = query
             .split('&')
@@ -279,6 +295,40 @@ pub fn fixture_reply(target: &str) -> Reply {
         return Reply::json(activity_page(offset));
     }
     Reply::status(404, "{}")
+}
+
+/// A bulk lookup answered from the saved batch fixture: every ID asked for
+/// that the fixture holds, in ChEMBL's own wording. An ID the fixture does
+/// not hold is absent from the answer, as it would be from ChEMBL's.
+pub fn batch_reply(list: &str, field: &str, fixture_name: &str, query: &str) -> String {
+    let asked: Vec<String> = query
+        .split('&')
+        .find_map(|part| part.strip_prefix(&format!("{field}__in=")))
+        .map(|ids| {
+            ids.split("%2C")
+                .map(|id| id.replace("%2C", ",").to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    let saved: serde_json::Value =
+        serde_json::from_str(&fixture(fixture_name)).expect("fixture parses");
+    let entries: Vec<serde_json::Value> = saved[list]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|entry| {
+            entry[field]
+                .as_str()
+                .is_some_and(|id| asked.iter().any(|wanted| wanted == id))
+        })
+        .collect();
+    serde_json::json!({
+        "page_meta": { "limit": 200, "offset": 0, "previous": null, "next": null,
+                       "total_count": entries.len() },
+        list: entries,
+    })
+    .to_string()
 }
 
 /// The 300-record fixture as page 0; later offsets are empty, as ChEMBL's
