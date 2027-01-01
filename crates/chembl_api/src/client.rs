@@ -152,6 +152,7 @@ impl ClientConfig {
 
 /// What ChEMBL says about itself, including the release the data came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ChemblStatus {
     pub db_version: Option<String>,
     pub release_date: Option<String>,
@@ -230,6 +231,7 @@ const KNOWN_STANDARD_TYPES: [&str; 20] = [
 
 /// The outcome of paging through `/activity`.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ActivityFetch {
     pub records: Vec<ActivityRecord>,
     /// `total_count` reported by ChEMBL for the query.

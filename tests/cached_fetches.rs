@@ -7,9 +7,7 @@ mod support;
 use std::path::Path;
 use std::time::Duration;
 
-use chembl_api::{
-    ActivityQuery, ActivityRecord, ChemblClient, ClientConfig, Compound, CompoundProperties,
-};
+use chembl_api::{ActivityQuery, ActivityRecord, ChemblClient, ClientConfig, Compound};
 use chembl_terminal::analysis::Filters;
 use chembl_terminal::app::{
     DataSource, Loaded, ProteinFetcher, RunOptions, add_assay_confidence, load_compound,
@@ -38,14 +36,9 @@ fn client(server: &TestServer) -> ChemblClient {
 }
 
 fn compound(chembl_id: &str, parent: Option<&str>) -> Compound {
-    Compound {
-        chembl_id: chembl_id.to_string(),
-        pref_name: None,
-        molecule_type: None,
-        max_phase: None,
-        parent_chembl_id: parent.map(str::to_string),
-        properties: CompoundProperties::default(),
-    }
+    let mut compound = Compound::new(chembl_id);
+    compound.parent_chembl_id = parent.map(str::to_string);
+    compound
 }
 
 /// A cache file in a temporary directory that already knows the compounds.

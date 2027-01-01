@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 /// A compound (ChEMBL calls it a molecule).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Compound {
     pub chembl_id: String,
     pub pref_name: Option<String>,
@@ -19,6 +20,20 @@ pub struct Compound {
 }
 
 impl Compound {
+    /// Build one from its ID, for a caller keeping its own copy. Everything
+    /// else starts empty and is assigned afterwards; a struct literal is not
+    /// possible outside this crate, since ChEMBL fields may be added.
+    pub fn new(chembl_id: impl Into<String>) -> Self {
+        Self {
+            chembl_id: chembl_id.into(),
+            pref_name: None,
+            molecule_type: None,
+            max_phase: None,
+            parent_chembl_id: None,
+            properties: CompoundProperties::default(),
+        }
+    }
+
     /// Name to show a human, falling back to the ChEMBL ID.
     pub fn display_name(&self) -> &str {
         match self.pref_name.as_deref() {
@@ -40,7 +55,9 @@ impl Compound {
 
 /// Calculated physicochemical properties. Every field is optional because
 /// ChEMBL leaves them out for biotherapeutics and sparsely curated entries.
+/// To build one, start from `CompoundProperties::default()` and assign.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct CompoundProperties {
     pub full_molformula: Option<String>,
     pub full_mwt: Option<f64>,
@@ -60,6 +77,7 @@ impl CompoundProperties {
 
 /// The target of an assay: a protein, a cell line, an organism, and so on.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct TargetRef {
     pub chembl_id: String,
     pub pref_name: Option<String>,
@@ -69,6 +87,17 @@ pub struct TargetRef {
 }
 
 impl TargetRef {
+    /// Build one from its ID, for a caller keeping its own copy. The name and
+    /// organism start as `None`, meaning not recorded, and are assigned
+    /// afterwards.
+    pub fn new(chembl_id: impl Into<String>) -> Self {
+        Self {
+            chembl_id: chembl_id.into(),
+            pref_name: None,
+            organism: None,
+        }
+    }
+
     pub fn display_name(&self) -> &str {
         match self.pref_name.as_deref() {
             Some(name) if !name.is_empty() => name,
@@ -83,6 +112,7 @@ impl TargetRef {
 
 /// One protein making up a target, as ChEMBL's `target_components` lists it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct TargetProtein {
     /// UniProt accession, e.g. `P00519`.
     pub accession: String,
@@ -92,16 +122,42 @@ pub struct TargetProtein {
     pub relationship: Option<String>,
 }
 
+impl TargetProtein {
+    /// Build one from its UniProt accession, for a caller keeping its own
+    /// copy. The description and relationship are assigned afterwards.
+    pub fn new(accession: impl Into<String>) -> Self {
+        Self {
+            accession: accession.into(),
+            description: None,
+            relationship: None,
+        }
+    }
+}
+
 /// A target with the proteins behind it.
 ///
 /// A cell line or an organism has no protein components, which is reported as
 /// an empty list rather than guessed at.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct TargetDetail {
     pub target: TargetRef,
     /// `SINGLE PROTEIN`, `CELL-LINE`, `CHIMERIC PROTEIN`, ...
     pub target_type: Option<String>,
     pub proteins: Vec<TargetProtein>,
+}
+
+impl TargetDetail {
+    /// Build one from its target, for a caller keeping its own copy. The type
+    /// starts as not recorded and the protein list empty; both are assigned
+    /// afterwards.
+    pub fn new(target: TargetRef) -> Self {
+        Self {
+            target,
+            target_type: None,
+            proteins: Vec::new(),
+        }
+    }
 }
 
 /// A target with the `target_type` ChEMBL gives it.
@@ -278,6 +334,7 @@ impl fmt::Display for Relation {
 
 /// One curated activity measurement: one compound, one target, one assay.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ActivityRecord {
     pub activity_id: i64,
     /// The form that was tested, which may be a salt of the parent. Empty when
@@ -285,6 +342,9 @@ pub struct ActivityRecord {
     pub molecule_chembl_id: String,
     pub parent_molecule_chembl_id: Option<String>,
     pub assay_chembl_id: Option<String>,
+    /// [`AssayType::Unassigned`] is ChEMBL's own code `U`. A record built
+    /// with [`ActivityRecord::new`] holds an empty [`AssayType::Other`] until
+    /// this is assigned.
     pub assay_type: AssayType,
     /// Mutant form used in the assay, e.g. `T315I`.
     pub assay_variant_mutation: Option<String>,
@@ -312,6 +372,56 @@ pub struct ActivityRecord {
 }
 
 impl ActivityRecord {
+    /// Build one from the fields a measurement cannot be without, for a
+    /// caller keeping its own copy. Everything else starts as not recorded
+    /// and is assigned afterwards:
+    ///
+    /// ```
+    /// use chembl_api::{ActivityRecord, AssayType, Relation, TargetRef};
+    ///
+    /// let target = TargetRef::new("CHEMBL1862");
+    /// let mut record = ActivityRecord::new(1, "CHEMBL941", target, "IC50");
+    /// assert!(!record.has_exact_value());
+    ///
+    /// record.assay_type = AssayType::Binding;
+    /// record.relation = Relation::Exact;
+    /// record.value = Some(40.0);
+    /// record.units = Some("nM".to_string());
+    /// assert!(record.has_exact_value());
+    /// ```
+    ///
+    /// The assay type starts as an empty [`AssayType::Other`] rather than
+    /// [`AssayType::Unassigned`], which is a statement ChEMBL makes.
+    pub fn new(
+        activity_id: i64,
+        molecule_chembl_id: impl Into<String>,
+        target: TargetRef,
+        standard_type: impl Into<String>,
+    ) -> Self {
+        Self {
+            activity_id,
+            molecule_chembl_id: molecule_chembl_id.into(),
+            parent_molecule_chembl_id: None,
+            assay_chembl_id: None,
+            assay_type: AssayType::Other(String::new()),
+            assay_variant_mutation: None,
+            assay_variant_accession: None,
+            target,
+            standard_type: standard_type.into(),
+            relation: Relation::Unknown,
+            value: None,
+            units: None,
+            upper_value: None,
+            text_value: None,
+            pchembl_value: None,
+            data_validity_comment: None,
+            potential_duplicate: false,
+            activity_comment: None,
+            document_chembl_id: None,
+            document_year: None,
+        }
+    }
+
     /// True when this record carries a number that may be summarised.
     pub fn has_exact_value(&self) -> bool {
         self.relation.is_exact() && self.value.is_some()
@@ -342,6 +452,42 @@ mod tests {
             assert_eq!(AssayType::from_code(code).code(), code);
         }
         assert_eq!(AssayType::from_code("z").code(), "Z");
+    }
+
+    #[test]
+    fn a_new_record_claims_nothing_chembl_did_not_say() {
+        let record = ActivityRecord::new(1, "CHEMBL941", TargetRef::new("CHEMBL1862"), "IC50");
+        // `U` is a code ChEMBL assigns, not the absence of one.
+        assert_ne!(record.assay_type, AssayType::Unassigned);
+        assert_eq!(record.assay_type, AssayType::from_code(""));
+        assert_eq!(record.relation, Relation::parse(None));
+        assert!(!record.has_exact_value() && !record.potential_duplicate);
+        assert_eq!(record.target.organism_label(), "unknown");
+
+        // Everything but the four required fields is absent, not filled in.
+        let json = serde_json::to_value(&record).expect("json");
+        let set: Vec<&str> = json
+            .as_object()
+            .expect("an object")
+            .iter()
+            .filter(|(_, value)| !value.is_null())
+            .map(|(name, _)| name.as_str())
+            .collect();
+        for name in &set {
+            assert!(
+                [
+                    "activity_id",
+                    "molecule_chembl_id",
+                    "target",
+                    "standard_type",
+                    "assay_type",
+                    "relation",
+                    "potential_duplicate"
+                ]
+                .contains(name),
+                "{name} is set"
+            );
+        }
     }
 
     #[test]

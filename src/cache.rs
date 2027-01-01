@@ -336,18 +336,16 @@ impl Cache {
                 params![chembl_id],
                 |row| {
                     let properties_json: String = row.get(5)?;
+                    let mut compound = Compound::new(row.get::<_, String>(0)?);
+                    compound.pref_name = row.get(1)?;
+                    compound.molecule_type = row.get(2)?;
+                    compound.max_phase = row.get(3)?;
+                    compound.parent_chembl_id = row.get(4)?;
+                    compound.properties =
+                        serde_json::from_str::<CompoundProperties>(&properties_json)
+                            .unwrap_or_default();
                     Ok(CachedCompound {
-                        compound: Compound {
-                            chembl_id: row.get(0)?,
-                            pref_name: row.get(1)?,
-                            molecule_type: row.get(2)?,
-                            max_phase: row.get(3)?,
-                            parent_chembl_id: row.get(4)?,
-                            properties: serde_json::from_str::<CompoundProperties>(
-                                &properties_json,
-                            )
-                            .unwrap_or_default(),
-                        },
+                        compound,
                         chembl_release: row.get(6)?,
                         fetched_at: row.get(7)?,
                     })
@@ -666,32 +664,34 @@ impl Cache {
         )?;
         let rows = stmt.query_map(params![fetch_id], |row| {
             let relation: Option<String> = row.get(10)?;
-            Ok(ActivityRecord {
-                activity_id: row.get(0)?,
-                molecule_chembl_id: row.get(1)?,
-                parent_molecule_chembl_id: row.get(2)?,
-                assay_chembl_id: row.get(3)?,
-                assay_type: AssayType::from_code(&row.get::<_, String>(4)?),
-                assay_variant_mutation: row.get(5)?,
-                assay_variant_accession: row.get(21)?,
-                target: TargetRef {
-                    chembl_id: row.get(6)?,
-                    pref_name: row.get(7)?,
-                    organism: row.get(8)?,
-                },
-                standard_type: row.get(9)?,
-                relation: Relation::parse(relation.as_deref()),
-                value: row.get(11)?,
-                units: row.get(12)?,
-                upper_value: row.get(13)?,
-                text_value: row.get(14)?,
-                pchembl_value: row.get(15)?,
-                data_validity_comment: row.get(16)?,
-                potential_duplicate: row.get::<_, i64>(17)? != 0,
-                activity_comment: row.get(18)?,
-                document_chembl_id: row.get(19)?,
-                document_year: row.get(20)?,
-            })
+            let mut target = TargetRef::new(row.get::<_, String>(6)?);
+            target.pref_name = row.get(7)?;
+            target.organism = row.get(8)?;
+            // The compiler does not notice a field left out here;
+            // `every_field_of_a_record_survives_the_cache` does.
+            let mut record = ActivityRecord::new(
+                row.get(0)?,
+                row.get::<_, String>(1)?,
+                target,
+                row.get::<_, String>(9)?,
+            );
+            record.parent_molecule_chembl_id = row.get(2)?;
+            record.assay_chembl_id = row.get(3)?;
+            record.assay_type = AssayType::from_code(&row.get::<_, String>(4)?);
+            record.assay_variant_mutation = row.get(5)?;
+            record.assay_variant_accession = row.get(21)?;
+            record.relation = Relation::parse(relation.as_deref());
+            record.value = row.get(11)?;
+            record.units = row.get(12)?;
+            record.upper_value = row.get(13)?;
+            record.text_value = row.get(14)?;
+            record.pchembl_value = row.get(15)?;
+            record.data_validity_comment = row.get(16)?;
+            record.potential_duplicate = row.get::<_, i64>(17)? != 0;
+            record.activity_comment = row.get(18)?;
+            record.document_chembl_id = row.get(19)?;
+            record.document_year = row.get(20)?;
+            Ok(record)
         })?;
 
         let mut records = Vec::new();
@@ -783,29 +783,23 @@ impl Cache {
              FROM target_protein WHERE target_chembl_id = ?1 ORDER BY ordinal",
         )?;
         let rows = stmt.query_map(params![target_chembl_id], |row| {
-            Ok(TargetProtein {
-                accession: row.get(0)?,
-                description: row.get(1)?,
-                relationship: row.get(2)?,
-            })
+            let mut protein = TargetProtein::new(row.get::<_, String>(0)?);
+            protein.description = row.get(1)?;
+            protein.relationship = row.get(2)?;
+            Ok(protein)
         })?;
         let mut proteins = Vec::new();
         for protein in rows {
             proteins.push(protein?);
         }
 
-        Ok(Some((
-            TargetDetail {
-                target: TargetRef {
-                    chembl_id: target_chembl_id.to_string(),
-                    pref_name,
-                    organism,
-                },
-                target_type,
-                proteins,
-            },
-            fetched_at,
-        )))
+        let mut target = TargetRef::new(target_chembl_id);
+        target.pref_name = pref_name;
+        target.organism = organism;
+        let mut detail = TargetDetail::new(target);
+        detail.target_type = target_type;
+        detail.proteins = proteins;
+        Ok(Some((detail, fetched_at)))
     }
 
     /// Store one protein sequence and description from UniProt.
@@ -1095,32 +1089,23 @@ mod tests {
     use super::*;
 
     fn sample_record(id: i64, relation: &str, value: Option<f64>) -> ActivityRecord {
-        ActivityRecord {
-            activity_id: id,
-            molecule_chembl_id: "CHEMBL941".to_string(),
-            parent_molecule_chembl_id: Some("CHEMBL941".to_string()),
-            assay_chembl_id: Some("CHEMBL846551".to_string()),
-            assay_type: AssayType::Binding,
-            assay_variant_mutation: Some("T315I".to_string()),
-            assay_variant_accession: Some("P00519".to_string()),
-            target: TargetRef {
-                chembl_id: "CHEMBL1862".to_string(),
-                pref_name: Some("Tyrosine-protein kinase ABL1".to_string()),
-                organism: Some("Homo sapiens".to_string()),
-            },
-            standard_type: "IC50".to_string(),
-            relation: Relation::parse(Some(relation)),
-            value,
-            units: Some("nM".to_string()),
-            upper_value: None,
-            text_value: None,
-            pchembl_value: Some(7.4),
-            data_validity_comment: None,
-            potential_duplicate: true,
-            activity_comment: None,
-            document_chembl_id: Some("CHEMBL1144977".to_string()),
-            document_year: Some(2003),
-        }
+        let mut target = TargetRef::new("CHEMBL1862");
+        target.pref_name = Some("Tyrosine-protein kinase ABL1".to_string());
+        target.organism = Some("Homo sapiens".to_string());
+        let mut record = ActivityRecord::new(id, "CHEMBL941", target, "IC50");
+        record.parent_molecule_chembl_id = Some("CHEMBL941".to_string());
+        record.assay_chembl_id = Some("CHEMBL846551".to_string());
+        record.assay_type = AssayType::Binding;
+        record.assay_variant_mutation = Some("T315I".to_string());
+        record.assay_variant_accession = Some("P00519".to_string());
+        record.relation = Relation::parse(Some(relation));
+        record.value = value;
+        record.units = Some("nM".to_string());
+        record.pchembl_value = Some(7.4);
+        record.potential_duplicate = true;
+        record.document_chembl_id = Some("CHEMBL1144977".to_string());
+        record.document_year = Some(2003);
+        record
     }
 
     /// Every record cached for a compound under [`sample_query`].
@@ -1137,6 +1122,102 @@ mod tests {
             standard_types: vec!["Ki".into(), "Kd".into(), "IC50".into(), "EC50".into()],
             max_records: 5000,
         }
+    }
+
+    /// Fails on a field that is null or `false`, so a field the client
+    /// library gains has to be given a value here, and then has to survive.
+    fn assert_every_field_is_set(value: &impl serde::Serialize) {
+        let json = serde_json::to_value(value).expect("json");
+        let mut left = vec![(String::new(), &json)];
+        while let Some((path, value)) = left.pop() {
+            match value {
+                serde_json::Value::Object(fields) => {
+                    left.extend(fields.iter().map(|(name, v)| (format!("{path}.{name}"), v)));
+                }
+                serde_json::Value::Array(items) => {
+                    assert!(!items.is_empty(), "{path} is empty");
+                    left.extend(items.iter().map(|v| (format!("{path}[]"), v)));
+                }
+                serde_json::Value::Null | serde_json::Value::Bool(false) => {
+                    panic!("{path} is not set, so this test would not notice it being lost")
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The library's types can gain fields without breaking this crate, so
+    /// the compiler no longer says when the cache drops one.
+    #[test]
+    fn every_field_of_a_record_survives_the_cache() {
+        let mut cache = Cache::open_in_memory().expect("cache");
+        let mut record = sample_record(1, ">", Some(40.0));
+        record.parent_molecule_chembl_id = Some("CHEMBL942".to_string());
+        record.upper_value = Some(50.0);
+        record.text_value = Some("text".to_string());
+        record.data_validity_comment = Some("Outside typical range".to_string());
+        record.activity_comment = Some("Active".to_string());
+        assert_every_field_is_set(&record);
+
+        cache
+            .put_activities(
+                "CHEMBL941",
+                &sample_query(),
+                std::slice::from_ref(&record),
+                Some(1),
+                true,
+                None,
+            )
+            .expect("store");
+        assert_eq!(stored(&cache, "CHEMBL941"), [record]);
+    }
+
+    #[test]
+    fn every_field_of_a_compound_survives_the_cache() {
+        let cache = Cache::open_in_memory().expect("cache");
+        let mut compound = Compound::new("CHEMBL1642");
+        compound.pref_name = Some("IMATINIB MESYLATE".to_string());
+        compound.molecule_type = Some("Small molecule".to_string());
+        compound.max_phase = Some(4.0);
+        compound.parent_chembl_id = Some("CHEMBL941".to_string());
+        compound.properties.full_molformula = Some("C30H35N7O4S".to_string());
+        compound.properties.full_mwt = Some(589.72);
+        compound.properties.alogp = Some(4.59);
+        compound.properties.psa = Some(86.28);
+        compound.properties.hba = Some(7);
+        compound.properties.hbd = Some(2);
+        compound.properties.aromatic_rings = Some(4);
+        compound.properties.num_ro5_violations = Some(1);
+        assert_every_field_is_set(&compound);
+
+        cache.put_compound(&compound, None).expect("store");
+        let cached = cache
+            .get_compound("CHEMBL1642")
+            .expect("load")
+            .expect("present");
+        assert_eq!(cached.compound, compound);
+    }
+
+    #[test]
+    fn every_field_of_a_target_survives_the_cache() {
+        let mut cache = Cache::open_in_memory().expect("cache");
+        let mut protein = TargetProtein::new("P00519");
+        protein.description = Some("Tyrosine-protein kinase ABL1".to_string());
+        protein.relationship = Some("FUSION PROTEIN".to_string());
+        let mut target = TargetRef::new("CHEMBL2096618");
+        target.pref_name = Some("Bcr/Abl fusion protein".to_string());
+        target.organism = Some("Homo sapiens".to_string());
+        let mut detail = TargetDetail::new(target);
+        detail.target_type = Some("CHIMERIC PROTEIN".to_string());
+        detail.proteins = vec![protein];
+        assert_every_field_is_set(&detail);
+
+        cache.put_target_detail(&detail).expect("store");
+        let (cached, _) = cache
+            .get_target_detail("CHEMBL2096618")
+            .expect("load")
+            .expect("present");
+        assert_eq!(cached, detail);
     }
 
     #[test]
@@ -1376,9 +1457,10 @@ mod tests {
     #[test]
     fn a_record_reached_through_two_compounds_is_kept_for_both() {
         let mut cache = Cache::open_in_memory().expect("cache");
-        let salt_record = ActivityRecord {
-            molecule_chembl_id: "CHEMBL1642".to_string(),
-            ..sample_record(1, "=", Some(40.0))
+        let salt_record = {
+            let mut record = sample_record(1, "=", Some(40.0));
+            record.molecule_chembl_id = "CHEMBL1642".to_string();
+            record
         };
         for queried in ["CHEMBL941", "CHEMBL1642"] {
             cache
@@ -1484,23 +1566,16 @@ mod tests {
     #[test]
     fn compounds_and_aliases_round_trip() {
         let mut cache = Cache::open_in_memory().expect("cache");
-        let compound = Compound {
-            chembl_id: "CHEMBL941".to_string(),
-            pref_name: Some("IMATINIB".to_string()),
-            molecule_type: Some("Small molecule".to_string()),
-            max_phase: Some(4.0),
-            parent_chembl_id: Some("CHEMBL941".to_string()),
-            properties: CompoundProperties {
-                full_molformula: Some("C29H31N7O".to_string()),
-                full_mwt: Some(493.62),
-                alogp: Some(4.59),
-                ..CompoundProperties::default()
-            },
-        };
-        let salt = Compound {
-            chembl_id: "CHEMBL1642".to_string(),
-            ..compound.clone()
-        };
+        let mut compound = Compound::new("CHEMBL941");
+        compound.pref_name = Some("IMATINIB".to_string());
+        compound.molecule_type = Some("Small molecule".to_string());
+        compound.max_phase = Some(4.0);
+        compound.parent_chembl_id = Some("CHEMBL941".to_string());
+        compound.properties.full_molformula = Some("C29H31N7O".to_string());
+        compound.properties.full_mwt = Some(493.62);
+        compound.properties.alogp = Some(4.59);
+        let mut salt = compound.clone();
+        salt.chembl_id = "CHEMBL1642".to_string();
         cache
             .put_search("Gleevec", &compound, std::slice::from_ref(&salt))
             .expect("store");

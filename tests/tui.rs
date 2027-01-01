@@ -55,6 +55,13 @@ fn type_keys(explorer: &mut Explorer, keys: &str) {
     }
 }
 
+fn human_target(id: &str, name: &str) -> TargetRef {
+    let mut target = TargetRef::new(id);
+    target.pref_name = Some(name.to_string());
+    target.organism = Some("Homo sapiens".to_string());
+    target
+}
+
 /// The protein data `p` would fetch for ABL1, built from the saved UniProt
 /// response rather than invented: the sequence is the real one, so every
 /// mutation has to land on its own residue.
@@ -86,11 +93,7 @@ fn abl1_protein(explorer: &Explorer) -> ProteinInfo {
     );
 
     ProteinInfo {
-        target: TargetRef {
-            chembl_id: "CHEMBL1862".to_string(),
-            pref_name: Some("Tyrosine-protein kinase ABL1".to_string()),
-            organism: Some("Homo sapiens".to_string()),
-        },
+        target: human_target("CHEMBL1862", "Tyrosine-protein kinase ABL1"),
         target_type: Some("SINGLE PROTEIN".to_string()),
         proteins: vec![TargetProteinInfo {
             mutations: place(&variants, &entry.sequence),
@@ -804,11 +807,7 @@ fn a_target_with_no_protein_says_so() {
     explorer.put_protein(
         &target,
         ProteinInfo {
-            target: TargetRef {
-                chembl_id: target.clone(),
-                pref_name: Some("K562".to_string()),
-                organism: Some("Homo sapiens".to_string()),
-            },
+            target: human_target(&target, "K562"),
             target_type: Some("CELL-LINE".to_string()),
             proteins: Vec::new(),
             unknown_accessions: Vec::new(),

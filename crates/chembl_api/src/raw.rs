@@ -357,7 +357,8 @@ impl RawActivity {
                 .assay_type
                 .as_deref()
                 .map(AssayType::from_code)
-                .unwrap_or(AssayType::Unassigned),
+                // Not `Unassigned`: that is a code ChEMBL assigns.
+                .unwrap_or_else(|| AssayType::Other(String::new())),
             assay_variant_mutation: self.assay_variant_mutation,
             assay_variant_accession: self.assay_variant_accession,
             target: TargetRef {
@@ -450,6 +451,21 @@ mod tests {
         f: Option<f64>,
         #[serde(default, deserialize_with = "de_opt_i64")]
         i: Option<i64>,
+    }
+
+    #[test]
+    fn a_missing_assay_type_is_not_reported_as_unassigned() {
+        let assay_type = |extra: &str| {
+            let json = format!(
+                r#"{{"activity_id": 1, "standard_type": "Ki", "target_chembl_id": "CHEMBL1"{extra}}}"#
+            );
+            let raw: RawActivity = serde_json::from_str(&json).expect("parse");
+            raw.into_domain().expect("usable").assay_type
+        };
+        assert_eq!(assay_type(r#", "assay_type": "U""#), AssayType::Unassigned);
+        for missing in ["", r#", "assay_type": null"#] {
+            assert_eq!(assay_type(missing), AssayType::Other(String::new()));
+        }
     }
 
     #[test]

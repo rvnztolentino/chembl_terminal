@@ -615,55 +615,48 @@ mod tests {
     use super::*;
     use crate::analysis::{Analysis, analyse};
     use crate::app::{FetchInfo, Provenance};
-    use chembl_api::{ActivityRecord, AssayType, CompoundProperties, Relation, TargetRef};
+    use chembl_api::{ActivityRecord, AssayType, Relation, TargetRef};
+
+    /// A record with some fields changed.
+    fn with(mut record: ActivityRecord, edit: impl FnOnce(&mut ActivityRecord)) -> ActivityRecord {
+        edit(&mut record);
+        record
+    }
+
+    /// A human target.
+    fn target(id: &str, name: &str) -> TargetRef {
+        let mut target = TargetRef::new(id);
+        target.pref_name = Some(name.to_string());
+        target.organism = Some("Homo sapiens".to_string());
+        target
+    }
 
     fn record(id: i64, relation: &str, value: Option<f64>) -> ActivityRecord {
-        ActivityRecord {
-            activity_id: id,
-            molecule_chembl_id: "CHEMBL941".to_string(),
-            parent_molecule_chembl_id: None,
-            assay_chembl_id: None,
-            assay_type: AssayType::Binding,
-            assay_variant_mutation: None,
-            assay_variant_accession: None,
-            target: TargetRef {
-                chembl_id: "CHEMBL1862".to_string(),
-                pref_name: Some("Tyrosine-protein kinase ABL1".to_string()),
-                organism: Some("Homo sapiens".to_string()),
-            },
-            standard_type: "IC50".to_string(),
-            relation: Relation::parse(Some(relation)),
-            value,
-            units: Some("nM".to_string()),
-            upper_value: None,
-            text_value: None,
-            pchembl_value: None,
-            data_validity_comment: None,
-            potential_duplicate: false,
-            activity_comment: None,
-            document_chembl_id: Some("CHEMBL1".to_string()),
-            document_year: Some(2003),
-        }
+        let target = target("CHEMBL1862", "Tyrosine-protein kinase ABL1");
+        let mut record = ActivityRecord::new(id, "CHEMBL941", target, "IC50");
+        record.assay_type = AssayType::Binding;
+        record.relation = Relation::parse(Some(relation));
+        record.value = value;
+        record.units = Some("nM".to_string());
+        record.document_chembl_id = Some("CHEMBL1".to_string());
+        record.document_year = Some(2003);
+        record
     }
 
     fn report_from(records: Vec<ActivityRecord>) -> Report {
         let analysis: Analysis = analyse(&records, "CHEMBL941", &kinds(), &Filters::default());
         assert_eq!(analysis.counts.fetched, records.len());
+        let mut compound = Compound::new("CHEMBL941");
+        compound.pref_name = Some("IMATINIB".to_string());
+        compound.molecule_type = Some("Small molecule".to_string());
+        compound.max_phase = Some(4.0);
+        compound.parent_chembl_id = Some("CHEMBL941".to_string());
+        compound.properties.full_molformula = Some("C29H31N7O".to_string());
+        compound.properties.full_mwt = Some(493.62);
         Report {
             target_kinds: kinds(),
             query: "imatinib".to_string(),
-            compound: Compound {
-                chembl_id: "CHEMBL941".to_string(),
-                pref_name: Some("IMATINIB".to_string()),
-                molecule_type: Some("Small molecule".to_string()),
-                max_phase: Some(4.0),
-                parent_chembl_id: Some("CHEMBL941".to_string()),
-                properties: CompoundProperties {
-                    full_molformula: Some("C29H31N7O".to_string()),
-                    full_mwt: Some(493.62),
-                    ..CompoundProperties::default()
-                },
-            },
+            compound,
             other_matches: Vec::new(),
             activity_molecule_chembl_id: "CHEMBL941".to_string(),
             fetch: FetchInfo {
@@ -746,22 +739,19 @@ mod tests {
 
     #[test]
     fn show_records_prints_each_measurement_exactly() {
-        let full = ActivityRecord {
-            molecule_chembl_id: "CHEMBL1642".to_string(),
-            assay_chembl_id: Some("CHEMBL846551".to_string()),
-            pchembl_value: Some(7.36),
-            ..record(101, "=", Some(43.651_58))
-        };
-        let duplicate = ActivityRecord {
-            potential_duplicate: true,
-            ..record(102, "=", Some(50.0))
-        };
-        let sparse = ActivityRecord {
-            molecule_chembl_id: String::new(),
-            units: Some("nM".to_string()),
-            document_year: None,
-            ..record(103, "", None)
-        };
+        let full = with(record(101, "=", Some(43.651_58)), |r| {
+            r.molecule_chembl_id = "CHEMBL1642".to_string();
+            r.assay_chembl_id = Some("CHEMBL846551".to_string());
+            r.pchembl_value = Some(7.36);
+        });
+        let duplicate = with(record(102, "=", Some(50.0)), |r| {
+            r.potential_duplicate = true
+        });
+        let sparse = with(record(103, "", None), |r| {
+            r.molecule_chembl_id = String::new();
+            r.units = Some("nM".to_string());
+            r.document_year = None;
+        });
         let records = vec![full, duplicate, sparse, record(104, ">", Some(10_000.0))];
         let options = RenderOptions {
             show_records: true,
@@ -794,10 +784,7 @@ mod tests {
 
     #[test]
     fn a_row_of_only_duplicates_shows_no_median_and_says_why() {
-        let duplicate = ActivityRecord {
-            potential_duplicate: true,
-            ..record(1, "=", Some(50.0))
-        };
+        let duplicate = with(record(1, "=", Some(50.0)), |r| r.potential_duplicate = true);
         let text = render(&report_from(vec![duplicate]), &RenderOptions::default());
         let row = text
             .lines()
@@ -812,10 +799,9 @@ mod tests {
 
     #[test]
     fn records_of_another_form_are_counted_in_the_row() {
-        let salt = ActivityRecord {
-            molecule_chembl_id: "CHEMBL1642".to_string(),
-            ..record(2, "=", Some(60.0))
-        };
+        let salt = with(record(2, "=", Some(60.0)), |r| {
+            r.molecule_chembl_id = "CHEMBL1642".to_string()
+        });
         let text = render(
             &report_from(vec![record(1, "=", Some(40.0)), salt]),
             &RenderOptions::default(),
@@ -837,10 +823,9 @@ mod tests {
             record(3, ">", Some(10_000.0)),
         ];
         for (id, mutation) in [(4, "T315I"), (5, "E255K")] {
-            records.push(ActivityRecord {
-                assay_variant_mutation: Some(mutation.to_string()),
-                ..record(id, "=", Some(40.0))
-            });
+            records.push(with(record(id, "=", Some(40.0)), |r| {
+                r.assay_variant_mutation = Some(mutation.to_string())
+            }));
         }
         for record in &mut records {
             record.target.organism = Some("Rattus norvegicus".to_string());
@@ -853,11 +838,7 @@ mod tests {
         let mut records = vec![record(1, "=", Some(10.0)), record(2, "=", Some(20.0))];
         for id in 3..=6 {
             let mut cell = record(id, "=", Some(100.0 * id as f64));
-            cell.target = TargetRef {
-                chembl_id: "CHEMBL385".to_string(),
-                pref_name: Some("K562".to_string()),
-                organism: Some("Homo sapiens".to_string()),
-            };
+            cell.target = target("CHEMBL385", "K562");
             records.push(cell);
         }
         let analysis = analyse(
@@ -898,12 +879,11 @@ mod tests {
             record(3, ">", Some(10_000.0)),
             record(4, ">", Some(10_000.0)),
         ];
-        records.push(ActivityRecord {
-            activity_comment: Some("Inactive".to_string()),
-            value: None,
-            relation: Relation::parse(None),
-            ..record(5, "=", None)
-        });
+        records.push(with(record(5, "=", None), |r| {
+            r.activity_comment = Some("Inactive".to_string());
+            r.value = None;
+            r.relation = Relation::parse(None);
+        }));
         let text = render(&report_from(records), &RenderOptions::default());
         let row = text
             .lines()
@@ -996,25 +976,21 @@ mod tests {
     #[test]
     fn control_characters_from_the_data_never_reach_the_terminal() {
         let evil = "a\u{1b}]0;title\u{7}\u{9b}2J\r\nFAKE\tb";
-        let nasty = ActivityRecord {
-            molecule_chembl_id: evil.to_string(),
-            assay_chembl_id: Some(evil.to_string()),
-            assay_variant_mutation: Some(evil.to_string()),
-            units: Some(evil.to_string()),
-            standard_type: "Ki".to_string(),
-            target: TargetRef {
-                chembl_id: evil.to_string(),
-                pref_name: Some(evil.to_string()),
-                organism: Some(evil.to_string()),
-            },
-            ..record(1, "=", Some(40.0))
-        };
-        let clean = report_from(vec![ActivityRecord {
-            standard_type: "Ki".to_string(),
-            molecule_chembl_id: "x".to_string(),
-            assay_variant_mutation: Some("x".to_string()),
-            ..record(1, "=", Some(40.0))
-        }]);
+        let mut evil_target = target(evil, evil);
+        evil_target.organism = Some(evil.to_string());
+        let nasty = with(record(1, "=", Some(40.0)), |r| {
+            r.molecule_chembl_id = evil.to_string();
+            r.assay_chembl_id = Some(evil.to_string());
+            r.assay_variant_mutation = Some(evil.to_string());
+            r.units = Some(evil.to_string());
+            r.standard_type = "Ki".to_string();
+            r.target = evil_target;
+        });
+        let clean = report_from(vec![with(record(1, "=", Some(40.0)), |r| {
+            r.standard_type = "Ki".to_string();
+            r.molecule_chembl_id = "x".to_string();
+            r.assay_variant_mutation = Some("x".to_string());
+        })]);
         let mut report = report_from(vec![nasty]);
         report.compound.pref_name = Some(evil.to_string());
         report.compound.molecule_type = Some(evil.to_string());

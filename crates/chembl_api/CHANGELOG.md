@@ -25,3 +25,7 @@ First release.
   `Retry-After`, or a backoff that doubles.
 - A page that takes ChEMBL too long is asked for again at half the size.
 - Bounds (`>`, `<`) and missing values are kept apart from exact ones.
+- Returned types are `#[non_exhaustive]`, so a new ChEMBL field is not a
+  breaking change. To build one, call its constructor (`ActivityRecord::new`,
+  `Compound::new`, `TargetRef::new`, `TargetDetail::new`, `TargetProtein::new`,
+  or `CompoundProperties::default`) and assign the other fields.

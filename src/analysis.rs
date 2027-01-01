@@ -1533,15 +1533,28 @@ mod tests {
     }
     use chembl_api::TargetRef;
 
+    /// A record with some fields changed.
+    fn with(mut record: ActivityRecord, edit: impl FnOnce(&mut ActivityRecord)) -> ActivityRecord {
+        edit(&mut record);
+        record
+    }
+
+    /// A human target.
+    fn target(id: &str, name: &str) -> TargetRef {
+        let mut target = TargetRef::new(id);
+        target.pref_name = Some(name.to_string());
+        target.organism = Some("Homo sapiens".to_string());
+        target
+    }
+
     /// A record with no value, as ChEMBL reports an inactive result.
     fn inactive(id: i64, target: &str, comment: &str, units: Option<&str>) -> ActivityRecord {
-        ActivityRecord {
-            activity_comment: Some(comment.to_string()),
-            value: None,
-            units: units.map(str::to_string),
-            relation: Relation::parse(None),
-            ..record(id, target, "B", "IC50", "=", None)
-        }
+        with(record(id, target, "B", "IC50", "=", None), |r| {
+            r.activity_comment = Some(comment.to_string());
+            r.value = None;
+            r.units = units.map(str::to_string);
+            r.relation = Relation::parse(None);
+        })
     }
 
     /// Every `target_type` ChEMBL uses, and what this tool reads it as.
@@ -1920,10 +1933,10 @@ mod tests {
         // With two candidate units, which row they belong to would be a
         // guess, so they stay apart.
         let mut ambiguous = records.clone();
-        ambiguous.push(ActivityRecord {
-            units: Some("uM".to_string()),
-            ..record(5, "CHEMBL1862", "B", "IC50", "=", Some(1.0))
-        });
+        ambiguous.push(with(
+            record(5, "CHEMBL1862", "B", "IC50", "=", Some(1.0)),
+            |r| r.units = Some("uM".to_string()),
+        ));
         let analysis = analyse(&ambiguous, "CHEMBL941", &kinds(), &Filters::default());
         assert_eq!(analysis.groups.len(), 3);
         assert!(
@@ -1939,9 +1952,11 @@ mod tests {
     /// with percentages would summarise two different quantities as one.
     #[test]
     fn a_value_without_units_is_never_folded_into_a_row_that_has_one() {
-        let unitless_value = |id: i64, value: f64| ActivityRecord {
-            units: None,
-            ..record(id, "CHEMBL1862", "B", "IC50", "=", Some(value))
+        let unitless_value = |id: i64, value: f64| {
+            with(
+                record(id, "CHEMBL1862", "B", "IC50", "=", Some(value)),
+                |r| r.units = None,
+            )
         };
         let records = vec![
             record(1, "CHEMBL1862", "B", "IC50", "=", Some(10.0)),
@@ -2004,9 +2019,11 @@ mod tests {
 
     #[test]
     fn unit_less_records_that_all_carry_values_fold_nowhere() {
-        let unitless_value = |id: i64, value: f64| ActivityRecord {
-            units: None,
-            ..record(id, "CHEMBL1862", "B", "IC50", "=", Some(value))
+        let unitless_value = |id: i64, value: f64| {
+            with(
+                record(id, "CHEMBL1862", "B", "IC50", "=", Some(value)),
+                |r| r.units = None,
+            )
         };
         let records = vec![
             record(1, "CHEMBL1862", "B", "IC50", "=", Some(10.0)),
@@ -2040,9 +2057,11 @@ mod tests {
     /// when the records left out gave no measurable number at all.
     #[test]
     fn a_median_left_short_by_duplicates_is_not_called_biased() {
-        let duplicate = |id: i64, value: f64| ActivityRecord {
-            potential_duplicate: true,
-            ..record(id, "CHEMBL1862", "B", "IC50", "=", Some(value))
+        let duplicate = |id: i64, value: f64| {
+            with(
+                record(id, "CHEMBL1862", "B", "IC50", "=", Some(value)),
+                |r| r.potential_duplicate = true,
+            )
         };
         let records = vec![
             record(1, "CHEMBL1862", "B", "IC50", "=", Some(10.0)),
@@ -2104,9 +2123,11 @@ mod tests {
 
     #[test]
     fn chembls_own_pchembl_is_reported_and_never_computed() {
-        let with_pchembl = |id: i64, value: f64, pchembl: Option<f64>| ActivityRecord {
-            pchembl_value: pchembl,
-            ..record(id, "CHEMBL1862", "B", "IC50", "=", Some(value))
+        let with_pchembl = |id: i64, value: f64, pchembl: Option<f64>| {
+            with(
+                record(id, "CHEMBL1862", "B", "IC50", "=", Some(value)),
+                |r| r.pchembl_value = pchembl,
+            )
         };
         let records = vec![
             with_pchembl(1, 10.0, Some(8.0)),
@@ -2114,11 +2135,13 @@ mod tests {
             // ChEMBL gives none for this one; nothing is filled in.
             with_pchembl(3, 30.0, None),
             // Excluded from the median, so excluded from the pChEMBL too.
-            ActivityRecord {
-                potential_duplicate: true,
-                pchembl_value: Some(5.0),
-                ..record(4, "CHEMBL1862", "B", "IC50", "=", Some(10_000.0))
-            },
+            with(
+                record(4, "CHEMBL1862", "B", "IC50", "=", Some(10_000.0)),
+                |r| {
+                    r.potential_duplicate = true;
+                    r.pchembl_value = Some(5.0);
+                },
+            ),
         ];
         let group = &analyse(&records, "CHEMBL941", &kinds(), &Filters::default()).groups[0];
         assert_eq!(group.n_pchembl, 2);
@@ -2165,32 +2188,16 @@ mod tests {
         relation: &str,
         value: Option<f64>,
     ) -> ActivityRecord {
-        ActivityRecord {
-            activity_id: id,
-            molecule_chembl_id: "CHEMBL941".to_string(),
-            parent_molecule_chembl_id: None,
-            assay_chembl_id: Some("CHEMBL1".to_string()),
-            assay_type: AssayType::from_code(assay),
-            assay_variant_mutation: None,
-            assay_variant_accession: None,
-            target: TargetRef {
-                chembl_id: target.to_string(),
-                pref_name: Some(target.to_string()),
-                organism: Some("Homo sapiens".to_string()),
-            },
-            standard_type: standard_type.to_string(),
-            relation: Relation::parse(Some(relation)),
-            value,
-            units: Some("nM".to_string()),
-            upper_value: None,
-            text_value: None,
-            pchembl_value: None,
-            data_validity_comment: None,
-            potential_duplicate: false,
-            activity_comment: None,
-            document_chembl_id: Some(format!("DOC{id}")),
-            document_year: Some(2003),
-        }
+        let mut record =
+            ActivityRecord::new(id, "CHEMBL941", self::target(target, target), standard_type);
+        record.assay_chembl_id = Some("CHEMBL1".to_string());
+        record.assay_type = AssayType::from_code(assay);
+        record.relation = Relation::parse(Some(relation));
+        record.value = value;
+        record.units = Some("nM".to_string());
+        record.document_chembl_id = Some(format!("DOC{id}"));
+        record.document_year = Some(2003);
+        record
     }
 
     #[test]
@@ -2205,10 +2212,11 @@ mod tests {
 
     #[test]
     fn mutant_forms_are_never_pooled() {
-        let mutant = |id, variant: &str, value| ActivityRecord {
-            assay_variant_mutation: Some(variant.to_string()),
-            assay_variant_accession: Some("P00519".to_string()),
-            ..record(id, "CHEMBL1862", "B", "Kd", "=", Some(value))
+        let mutant = |id, variant: &str, value| {
+            with(record(id, "CHEMBL1862", "B", "Kd", "=", Some(value)), |r| {
+                r.assay_variant_mutation = Some(variant.to_string());
+                r.assay_variant_accession = Some("P00519".to_string());
+            })
         };
         let records = vec![
             record(1, "CHEMBL1862", "B", "Kd", "=", Some(2.0)),
@@ -2450,10 +2458,10 @@ mod tests {
 
     #[test]
     fn potential_duplicates_are_left_out_by_default_and_counted() {
-        let duplicate = ActivityRecord {
-            potential_duplicate: true,
-            ..record(2, "CHEMBL1862", "B", "Ki", "=", Some(1_000.0))
-        };
+        let duplicate = with(
+            record(2, "CHEMBL1862", "B", "Ki", "=", Some(1_000.0)),
+            |r| r.potential_duplicate = true,
+        );
         let records = vec![
             record(1, "CHEMBL1862", "B", "Ki", "=", Some(10.0)),
             duplicate,
@@ -2480,13 +2488,15 @@ mod tests {
 
     #[test]
     fn a_row_without_a_median_says_why() {
-        let duplicate = |id| ActivityRecord {
-            potential_duplicate: true,
-            ..record(id, "CHEMBL1862", "B", "Ki", "=", Some(10.0))
+        let duplicate = |id| {
+            with(record(id, "CHEMBL1862", "B", "Ki", "=", Some(10.0)), |r| {
+                r.potential_duplicate = true
+            })
         };
-        let flagged = |id| ActivityRecord {
-            data_validity_comment: Some("Outside typical range".to_string()),
-            ..record(id, "CHEMBL1862", "B", "Ki", "=", Some(10.0))
+        let flagged = |id| {
+            with(record(id, "CHEMBL1862", "B", "Ki", "=", Some(10.0)), |r| {
+                r.data_validity_comment = Some("Outside typical range".to_string())
+            })
         };
         let bound = || record(9, "CHEMBL1862", "B", "Ki", ">", Some(10.0));
         for (records, why) in [
@@ -2516,9 +2526,11 @@ mod tests {
         let records: Vec<ActivityRecord> = values
             .iter()
             .zip(1..)
-            .map(|(value, id)| ActivityRecord {
-                units: units.map(str::to_string),
-                ..record(id, "CHEMBL1862", "B", standard_type, "=", Some(*value))
+            .map(|(value, id)| {
+                with(
+                    record(id, "CHEMBL1862", "B", standard_type, "=", Some(*value)),
+                    |r| r.units = units.map(str::to_string),
+                )
             })
             .collect();
         let all = Filters {
@@ -2587,9 +2599,10 @@ mod tests {
 
     #[test]
     fn records_of_another_form_are_counted_per_row() {
-        let form = |id, molecule: &str| ActivityRecord {
-            molecule_chembl_id: molecule.to_string(),
-            ..record(id, "CHEMBL1862", "B", "Ki", "=", Some(10.0))
+        let form = |id, molecule: &str| {
+            with(record(id, "CHEMBL1862", "B", "Ki", "=", Some(10.0)), |r| {
+                r.molecule_chembl_id = molecule.to_string()
+            })
         };
         // The blank one does not say which form it was, so it is not claimed.
         let records = vec![form(1, "CHEMBL941"), form(2, "CHEMBL1642"), form(3, "")];
@@ -2602,9 +2615,10 @@ mod tests {
 
     #[test]
     fn rows_are_sorted_by_the_n_they_show() {
-        let duplicate = |id| ActivityRecord {
-            potential_duplicate: true,
-            ..record(id, "CHEMBL1", "B", "Ki", "=", Some(5.0))
+        let duplicate = |id| {
+            with(record(id, "CHEMBL1", "B", "Ki", "=", Some(5.0)), |r| {
+                r.potential_duplicate = true
+            })
         };
         let records = [
             // Three exact values, but only one of them is in the median.

@@ -593,6 +593,7 @@ pub fn load_compound(
                     total_count,
                     truncated,
                     skipped,
+                    ..
                 } = fetched;
                 if let Some(cache) = cache.as_deref_mut() {
                     let saved = cache.put_activities(
@@ -1421,46 +1422,27 @@ mod tests {
     }
 
     use super::*;
-    use chembl_api::{AssayType, CompoundProperties, Relation, TargetRef};
+    use chembl_api::{AssayType, Relation, TargetRef};
 
     fn compound() -> Compound {
-        Compound {
-            chembl_id: "CHEMBL941".to_string(),
-            pref_name: Some("IMATINIB".to_string()),
-            molecule_type: Some("Small molecule".to_string()),
-            max_phase: Some(4.0),
-            parent_chembl_id: Some("CHEMBL941".to_string()),
-            properties: CompoundProperties::default(),
-        }
+        let mut compound = Compound::new("CHEMBL941");
+        compound.pref_name = Some("IMATINIB".to_string());
+        compound.molecule_type = Some("Small molecule".to_string());
+        compound.max_phase = Some(4.0);
+        compound.parent_chembl_id = Some("CHEMBL941".to_string());
+        compound
     }
 
     fn record(id: i64) -> ActivityRecord {
-        ActivityRecord {
-            activity_id: id,
-            molecule_chembl_id: "CHEMBL941".to_string(),
-            parent_molecule_chembl_id: None,
-            assay_chembl_id: None,
-            assay_type: AssayType::Binding,
-            assay_variant_mutation: None,
-            assay_variant_accession: None,
-            target: TargetRef {
-                chembl_id: "CHEMBL1862".to_string(),
-                pref_name: Some("ABL1".to_string()),
-                organism: Some("Homo sapiens".to_string()),
-            },
-            standard_type: "IC50".to_string(),
-            relation: Relation::Exact,
-            value: Some(40.0 + id as f64),
-            units: Some("nM".to_string()),
-            upper_value: None,
-            text_value: None,
-            pchembl_value: None,
-            data_validity_comment: None,
-            potential_duplicate: false,
-            activity_comment: None,
-            document_chembl_id: None,
-            document_year: None,
-        }
+        let mut target = TargetRef::new("CHEMBL1862");
+        target.pref_name = Some("ABL1".to_string());
+        target.organism = Some("Homo sapiens".to_string());
+        let mut record = ActivityRecord::new(id, "CHEMBL941", target, "IC50");
+        record.assay_type = AssayType::Binding;
+        record.relation = Relation::Exact;
+        record.value = Some(40.0 + id as f64);
+        record.units = Some("nM".to_string());
+        record
     }
 
     /// Fill a cache as a successful online run would, then read it offline.

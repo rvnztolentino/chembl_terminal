@@ -61,7 +61,9 @@ confidence score.
 - Requests run one at a time and are retried when ChEMBL is busy. Large
   compounds can take over a minute.
 - Text is returned as ChEMBL sends it. Remove control characters before printing.
-- Match the enums with a `_` arm, since they may gain variants.
+- Match the enums with a `_` arm, since they may gain variants. The returned
+  structs may gain fields: end a pattern with `..`, and build one with its
+  constructor, such as `ActivityRecord::new`, then assign the rest.
 
 ## Licence and citation
 
