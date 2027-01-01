@@ -192,6 +192,15 @@ fn json_output_is_machine_readable_and_self_describing() {
         assert!(group["n_other_form"].is_number());
         assert!(group["n_censored"].is_number());
         assert!(group["n_missing_value"].is_number());
+        let count = |name: &str| group[name].as_u64().expect("a count");
+        assert_eq!(
+            count("n_exact")
+                + count("n_censored")
+                + count("n_unknown_relation")
+                + count("n_without_value_or_bound"),
+            count("n_records"),
+            "{group}"
+        );
     }
 
     // Filters are part of the payload, not hidden in the renderer.

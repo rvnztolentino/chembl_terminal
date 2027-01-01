@@ -16,7 +16,7 @@ use crate::analysis::{
 use crate::app::TargetProteinInfo;
 use crate::protein::{Substitution, short_description, split_variant};
 use crate::ui::text::flags;
-use crate::ui::{exact_value, target_label};
+use crate::ui::{assay_code, assay_name, exact_value, target_label};
 use crate::uniprot;
 use crate::util::{canonical_activity_type, format_age, format_value, now_unix, truncate};
 use crate::{
@@ -182,7 +182,7 @@ fn filter_parts(explorer: &Explorer) -> Vec<String> {
         .iter()
         .map(|t| canonical_activity_type(t))
         .collect();
-    let assays: Vec<&str> = filters.assay_types.iter().map(|t| t.code()).collect();
+    let assays: Vec<&str> = filters.assay_types.iter().map(assay_code).collect();
     let mut parts = vec![
         format!("Type: {}", types.join(" ")),
         format!(
@@ -421,7 +421,7 @@ fn draw_groups(frame: &mut Frame, area: Rect, explorer: &mut Explorer) {
             row.push(Cell::from(truncate(&c.target_kind, target_kind)));
         }
         row.extend([
-            Cell::from(group.key.assay_type.code().to_string()),
+            Cell::from(assay_code(&group.key.assay_type).to_string()),
             Cell::from(truncate(&c.kind, kind)),
             Cell::from(truncate(&c.unit, unit)),
             right(&c.n),
@@ -457,7 +457,7 @@ fn draw_selected(frame: &mut Frame, area: Rect, explorer: &Explorer) {
                 target.chembl_id,
                 target.organism_label(),
                 group.target_kind.label(),
-                group.key.assay_type
+                assay_name(&group.key.assay_type)
             );
             let room = width.saturating_sub(rest.chars().count()).max(10);
             vec![
@@ -499,6 +499,10 @@ fn summary_sentence(group: &ActivityGroup) -> String {
 
 fn caveats(group: &ActivityGroup) -> String {
     let mut parts = vec![format!("{} records", group.n_records)];
+    // First, because this line is cut off where the window ends.
+    if group.key.is_reciprocal() {
+        parts.push("reciprocal unit: larger usually means tighter binding".to_string());
+    }
     match &group.summary {
         Some(s) if s.has_spread() && s.scale == Scale::Log => parts.push("log scale".to_string()),
         Some(s) if s.has_spread() => parts.push("linear scale".to_string()),
@@ -556,7 +560,7 @@ fn draw_details(frame: &mut Frame, area: Rect, explorer: &mut Explorer) {
         "{} · {} · assay {}",
         target.organism_label(),
         group.target_kind.label(),
-        group.key.assay_type
+        assay_name(&group.key.assay_type)
     )));
     header.push(Line::from(summary_sentence(group)));
     header.push(Line::from(caveats(group)).dim());
@@ -1108,7 +1112,7 @@ fn draw_filters(frame: &mut Frame, area: Rect, explorer: &mut Explorer) {
 fn describe(item: &FilterItem) -> (&'static str, String, bool) {
     match item {
         FilterItem::ActivityType(name) => ("Measurement type", name.clone(), false),
-        FilterItem::AssayType(kind) => ("Assay type", kind.to_string(), false),
+        FilterItem::AssayType(kind) => ("Assay type", assay_name(kind), false),
         FilterItem::Censored(policy) => (
             "Bounds ('>' and '<')",
             match policy {
@@ -1162,8 +1166,8 @@ const HELP: &[&str] = &[
     "fam protein family, cgrp group of complexes: the record does not say which member was",
     "measured.",
     "nucl nucleic acid, pnuc protein nucleic-acid complex, smol small molecule,",
-    "sugar oligosaccharide, macro macromolecule, lipid, metal: potency at a named molecule that",
-    "is not a single protein.",
+    "sugar oligosaccharide, macro macromolecule, lipid, metal: potency at a molecular target",
+    "that is not a single protein. Some entries name only the kind of molecule, not which one.",
     "cell org tiss subc pheno: a cell or organism readout, not a potency at a target. It depends",
     "on uptake, efflux, growth and anything else the cell does.",
     "unchk admet nonmol, unkn unknown to ChEMBL: ChEMBL has not tied these records to an",
@@ -1185,6 +1189,7 @@ const HELP: &[&str] = &[
     "Potency and similar), where halfway between 1 and 10000 is 100. Rows with a zero or",
     "negative value, and all other types, use a linear scale.",
     "Assay types: B binding, F functional, A ADMET, T toxicity, P physicochemical, U unassigned.",
+    "A dash in ASSAY means ChEMBL records no assay type.",
     "IC50 and EC50 depend on the assay's own conditions: for a kinase on the ATP concentration",
     "(Cheng-Prusoff), for cells on seeding density and incubation time. Numbers from different",
     "papers are therefore not directly comparable. Ki and Kd do not depend on them.",
@@ -1216,6 +1221,8 @@ const HELP: &[&str] = &[
     "     or inactives, so the median is biased towards potency: read it with the > and ¬ counts",
     "↔    the values span more than 100-fold, or an IQR of more than ten-fold, which usually",
     "     means pooled assay formats or conditions: too wide for a median to stand for them",
+    "↑    a reciprocal unit such as M-1, usually an association constant: a larger value means",
+    "     tighter binding, the opposite of the other rows",
 ];
 
 fn draw_help(frame: &mut Frame, area: Rect, explorer: &mut Explorer) {

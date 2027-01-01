@@ -124,8 +124,40 @@ pub struct Report {
     pub target_kinds: TargetKinds,
     pub fetch: FetchInfo,
     pub provenance: Provenance,
+    /// How far `--assay-confidence=MIN` got; `None` without a minimum.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confidence_filter: Option<ConfidenceFilter>,
     /// Things the user must know about these numbers.
     pub warnings: Vec<String>,
+}
+
+/// What `--assay-confidence=MIN` tested, section by section.
+///
+/// A section is tested in table order only until enough rows pass to fill the
+/// table, so a row can be in the report without having been tested.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ConfidenceFilter {
+    pub minimum: i64,
+    /// Rows of one section tested at most.
+    pub rows_scanned_cap: usize,
+    pub sections: Vec<SectionConfidence>,
+}
+
+/// One section's rows under `--assay-confidence=MIN`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SectionConfidence {
+    pub section: Section,
+    /// Rows before the filter.
+    pub n_rows: usize,
+    /// Rows whose assays were asked about and held against the minimum.
+    pub n_tested: usize,
+    /// Tested rows that were kept.
+    pub n_passed: usize,
+    /// Of those, rows kept because no score is known, which is not a low one.
+    pub n_passed_without_score: usize,
+    /// Rows still in the report: those that passed, and any after them that
+    /// were never tested.
+    pub n_kept: usize,
 }
 
 /// Everything known about a compound before any filter is applied.
@@ -169,6 +201,7 @@ impl Loaded {
             activity_molecule_chembl_id: self.activity_molecule_chembl_id,
             fetch: self.fetch,
             provenance: self.provenance,
+            confidence_filter: None,
             warnings: self.warnings,
         }
     }
@@ -848,7 +881,6 @@ pub fn add_assay_confidence(
             None,
             &BTreeSet::new(),
             &BTreeSet::new(),
-            &[],
         );
         return;
     }
@@ -859,16 +891,18 @@ pub fn add_assay_confidence(
     // is a statement about the assays.
     let mut hidden: BTreeSet<usize> = BTreeSet::new();
     let mut dropped: BTreeSet<usize> = BTreeSet::new();
-    let mut counts: Vec<(Section, usize, usize)> = Vec::new();
+    let rows_scanned_cap = per_section.max(ROWS_SCANNED_CAP);
+    let mut tested: Vec<SectionConfidence> = Vec::new();
     for (section, rows) in &sections {
         let mut passed = 0;
         let mut walked = 0;
         let mut hidden_here = 0;
+        let mut without_score = 0;
         // A section where almost everything is weak would otherwise be walked
         // to its end, which for a well-studied compound is a thousand rows
         // and a request for every one of them. Scoring stops here instead,
         // with a note, rather than asking ChEMBL about rows no one asked for.
-        let scan = rows.len().min(per_section.max(ROWS_SCANNED_CAP));
+        let scan = rows.len().min(rows_scanned_cap);
         while walked < scan && passed < per_section {
             let row = rows[walked];
             // Score the next stretch of rows together when this one has not
@@ -882,6 +916,9 @@ pub fn add_assay_confidence(
             // An unknown score is not a low score: such a row passes, and
             // says it was looked up and came back empty.
             let passes = summary.lowest.is_none_or(|lowest| lowest >= minimum);
+            if summary.lowest.is_none() {
+                without_score += 1;
+            }
             group.confidence = Some(summary);
             if passes {
                 passed += 1;
@@ -906,17 +943,22 @@ pub fn add_assay_confidence(
                 section.heading()
             ));
         }
-        counts.push((*section, rows.len(), rows.len() - hidden_here - unscored));
+        tested.push(SectionConfidence {
+            section: *section,
+            n_rows: rows.len(),
+            n_tested: walked,
+            n_passed: passed,
+            n_passed_without_score: without_score,
+            n_kept: rows.len() - hidden_here - unscored,
+        });
     }
 
-    finish_confidence(
-        report,
-        &mut scores,
-        Some(minimum),
-        &hidden,
-        &dropped,
-        &counts,
-    );
+    let filter = ConfidenceFilter {
+        minimum,
+        rows_scanned_cap,
+        sections: tested,
+    };
+    finish_confidence(report, &mut scores, Some(filter), &hidden, &dropped);
 }
 
 /// The assays behind `rows`, each once.
@@ -936,14 +978,14 @@ fn assay_ids(groups: &[ActivityGroup], rows: &[usize]) -> Vec<String> {
 fn finish_confidence(
     report: &mut Report,
     scores: &mut AssayScores<'_, impl FnMut(&str)>,
-    minimum: Option<i64>,
+    filter: Option<ConfidenceFilter>,
     hidden: &BTreeSet<usize>,
     dropped: &BTreeSet<usize>,
-    counts: &[(Section, usize, usize)],
 ) {
     report.warnings.append(&mut scores.warnings);
 
-    if let Some(minimum) = minimum {
+    if let Some(filter) = &filter {
+        let minimum = filter.minimum;
         if !hidden.is_empty() {
             report.analysis.notes.push(format!(
                 "{} row(s) are hidden because ChEMBL's lowest assay confidence for them is below {minimum} (--assay-confidence). Every row shown in their place was scored too.",
@@ -960,7 +1002,8 @@ fn finish_confidence(
         }
         // The notes were written before this filter, so the counts they give
         // are restated rather than left to disagree with the table.
-        for &(section, before, after) in counts {
+        for counts in &filter.sections {
+            let (section, before, after) = (counts.section, counts.n_rows, counts.n_kept);
             if before == after {
                 continue;
             }
@@ -972,6 +1015,8 @@ fn finish_confidence(
             }
         }
     }
+
+    report.confidence_filter = filter;
 
     // Only an answer from ChEMBL supports "ChEMBL gives no score"; an assay
     // that could not be looked up is counted apart.

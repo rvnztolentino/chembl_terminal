@@ -981,6 +981,57 @@ fn a_minimum_confidence_never_shows_a_row_it_did_not_score() {
     );
 }
 
+/// A section is tested only until the table is full, so the JSON holds rows
+/// nobody tested. It has to say so, and how many.
+#[test]
+fn the_report_says_how_far_a_minimum_was_tested() {
+    let targets: Vec<String> = (1..=40).map(|n| format!("CHEMBL80{n:02}")).collect();
+    let names: Vec<&str> = targets.iter().map(String::as_str).collect();
+    // Row 1 is weak, row 2 passes, row 3 has no score; the rest are weak, and
+    // past the point where the table is full.
+    let mut scores = vec![Some(1); 40];
+    scores[1] = Some(9);
+    scores[2] = None;
+    let server = serve_scored(rows_with_assays(&names), scores);
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut cache = cache(dir.path());
+    let mut report = load("CHEMBL941", &options(&DEFAULT_TYPES), &server, &mut cache)
+        .into_report(&Filters::default());
+    let section = report.analysis.groups[0].section;
+    assert!(report.confidence_filter.is_none(), "no filter yet");
+
+    add_assay_confidence(
+        &mut report,
+        2,
+        Some(7),
+        Some(&mut client(&server)),
+        Some(&mut cache),
+        |_| {},
+    );
+
+    let filter = report.confidence_filter.as_ref().expect("a filter ran");
+    assert_eq!((filter.minimum, filter.rows_scanned_cap), (7, 200));
+    assert_eq!(filter.sections.len(), 1);
+    let counts = &filter.sections[0];
+    assert_eq!(counts.section, section);
+    assert_eq!(counts.n_rows, 40);
+    assert_eq!(counts.n_tested, 3, "until two rows passed");
+    assert_eq!(counts.n_passed, 2);
+    assert_eq!(counts.n_passed_without_score, 1);
+    assert_eq!(counts.n_kept, 39, "only the weak tested row went");
+
+    // The same numbers can be read off the rows themselves.
+    let groups = &report.analysis.groups;
+    assert_eq!(groups.len(), counts.n_kept);
+    let tested = groups.iter().filter(|g| g.confidence.is_some()).count();
+    assert_eq!(tested, counts.n_passed, "every other row is untested");
+
+    let json = chembl_terminal::ui::json::render(&report, false).expect("json");
+    let json: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
+    assert_eq!(json["confidence_filter"]["minimum"], 7);
+    assert_eq!(json["confidence_filter"]["sections"][0]["n_tested"], 3);
+}
+
 /// A score ChEMBL does not give is not a low score.
 #[test]
 fn rows_chembl_scores_for_none_are_kept_and_reported_as_unknown() {
@@ -1049,6 +1100,7 @@ fn asking_without_a_minimum_scores_only_the_rows_on_show() {
         .filter(|group| group.confidence.is_some())
         .count();
     assert_eq!(scored, 2, "only the rows on show");
+    assert!(report.confidence_filter.is_none(), "nothing was filtered");
 }
 
 /// A section where almost nothing reaches the minimum is not scanned to its
@@ -1091,6 +1143,17 @@ fn a_section_that_stops_short_shows_no_unscored_row() {
     assert!(
         notes.contains("10 further row(s)") && notes.contains("were not scored"),
         "{notes}"
+    );
+    let filter = report.confidence_filter.as_ref().expect("a filter ran");
+    let counts = &filter.sections[0];
+    assert_eq!(
+        (
+            counts.n_rows,
+            counts.n_tested,
+            counts.n_passed,
+            counts.n_kept
+        ),
+        (210, 200, 0, 0)
     );
     // Scoring stopped at the cap rather than asking about every row.
     assert!(

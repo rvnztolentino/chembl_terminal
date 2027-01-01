@@ -69,6 +69,7 @@ whole cell.
 |---|---|
 | `½` | Under half the records gave a number. The median may look too potent. |
 | `↔` | Values too spread out for one median |
+| `↑` | Reciprocal unit, such as `M-1`. A larger value usually means tighter binding. |
 | `¬n` | Records reported inactive |
 | `&n` | Records on another form, such as a salt |
 

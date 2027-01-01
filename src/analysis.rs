@@ -152,10 +152,45 @@ impl GroupKey {
         })
     }
 
+    /// True when the values are per concentration, as an association constant
+    /// is: a larger one usually means tighter binding, the opposite of a Ki,
+    /// Kd or IC50 in nM.
+    pub fn is_reciprocal(&self) -> bool {
+        self.units.as_deref().is_some_and(is_per_molar)
+    }
+
     /// True when the records may come from several different mutants.
     pub fn is_unspecified_mutant(&self) -> bool {
         self.variant.as_deref() == Some(UNSPECIFIED_VARIANT)
     }
+}
+
+/// Whether a unit is one over a molar concentration, however it is written:
+/// `M-1`, `uM-1`, `1/M`, or `10'5/M` with ChEMBL's power of ten in front.
+///
+/// A rate is not (`s-1`, `M-1 s-1`), and neither is a concentration whose
+/// denominator is a volume (`ug.mL-1`) or a count per length (`mm-1`).
+fn is_per_molar(unit: &str) -> bool {
+    let mut unit = unit.trim();
+    if let Some(power) = unit
+        .strip_prefix("10'")
+        .or_else(|| unit.strip_prefix("10^"))
+    {
+        unit = power
+            .trim_start_matches('-')
+            .trim_start_matches(|c: char| c.is_ascii_digit())
+            .trim_start();
+    }
+    let base = unit
+        .strip_prefix("1/")
+        .or_else(|| unit.strip_prefix('/'))
+        .or_else(|| unit.strip_suffix("^-1"))
+        .or_else(|| unit.strip_suffix("^(-1)"))
+        .or_else(|| unit.strip_suffix("-1"))
+        .or_else(|| unit.strip_suffix("⁻¹"));
+    // Case matters: M is molar, m is a metre or the prefix milli.
+    base.and_then(|base| base.trim().strip_suffix('M'))
+        .is_some_and(|prefix| matches!(prefix, "" | "m" | "u" | "µ" | "μ" | "n" | "p" | "f"))
 }
 
 /// What ChEMBL's `target_type` says about the kind of evidence a row holds.
@@ -335,8 +370,8 @@ pub enum Section {
     /// A family or a group of complexes, where the record does not say which
     /// member.
     Families,
-    /// A named molecular target that is not a single protein, such as DNA or a
-    /// ribosome.
+    /// A molecular target that is not a single protein, such as a ribosome.
+    /// ChEMBL may name only the kind of molecule, as in "Nucleic Acid".
     Molecules,
     /// Cells, organisms or tissue: a phenotypic readout.
     Phenotypic,
@@ -380,8 +415,9 @@ impl Section {
                  measured"
             }
             Self::Molecules => {
-                "potency at a named molecule that is not a single protein, such as a nucleic \
-                 acid, lipid, metal, sugar or small molecule"
+                "potency at a molecular target that is not a single protein, such as a nucleic \
+                 acid, lipid, metal, sugar or small molecule; some entries name only the kind of \
+                 molecule, not which one"
             }
             Self::Phenotypic => {
                 "a cell or organism readout, not a potency at a target: it depends on \
@@ -580,10 +616,21 @@ pub struct ActivityGroup {
     pub summary: Option<ValueSummary>,
     /// Why there is no summary; `None` when there is one.
     pub no_summary_because: Option<NoSummary>,
+    /// Every record is in exactly one of `n_exact`, `n_censored`,
+    /// `n_unknown_relation` and `n_without_value_or_bound`, so those four add
+    /// up to this. `n_missing_value` and `n_inactive` overlap them.
     pub n_records: usize,
+    /// Records with an `=` value, whether or not the summary uses them.
     pub n_exact: usize,
+    /// Records giving a bound, even one ChEMBL records no number for.
     pub n_censored: usize,
+    /// Records with a value whose relation is missing, approximate or not
+    /// recognised.
     pub n_unknown_relation: usize,
+    /// Records with neither a value nor a bound, inactive ones included.
+    pub n_without_value_or_bound: usize,
+    /// Records with no value that ChEMBL does not report as inactive. One
+    /// giving a bound without a number is also in `n_censored`.
     pub n_missing_value: usize,
     /// Records carrying a ChEMBL curation warning.
     pub n_validity_flagged: usize,
@@ -592,8 +639,8 @@ pub struct ActivityGroup {
     /// Records measured on another form of the compound, such as a salt.
     pub n_other_form: usize,
     /// Records ChEMBL reports as inactive: a result, not a missing value.
-    /// Some of these are also counted in `n_censored`, since ChEMBL often
-    /// writes an inactive result as a bound.
+    /// Each is also counted by its relation: ChEMBL often writes an inactive
+    /// result as a bound, and otherwise usually gives neither value nor bound.
     pub n_inactive: usize,
     /// Records with no units, folded in from a row that existed only because
     /// inactive records carry none.
@@ -1112,6 +1159,7 @@ fn build_group(
     let (mut n_exact, mut n_censored, mut n_unknown, mut n_missing) = (0, 0, 0, 0);
     let (mut n_flagged, mut n_duplicate, mut n_other_form) = (0, 0, 0);
     let (mut n_inactive, mut n_without_units) = (0, 0);
+    let mut n_without_value_or_bound = 0;
     let mut pchembl_values: Vec<f64> = Vec::new();
     let (mut left_out_flagged, mut left_out_duplicate) = (false, false);
     let mut year_min: Option<i64> = None;
@@ -1173,6 +1221,8 @@ fn build_group(
                     relation: record.relation.clone(),
                     value: None,
                 });
+            } else {
+                n_without_value_or_bound += 1;
             }
             continue;
         }
@@ -1205,6 +1255,12 @@ fn build_group(
         }
     }
 
+    debug_assert_eq!(
+        n_exact + n_censored + n_unknown + n_without_value_or_bound,
+        records.len(),
+        "every record is counted once by its relation"
+    );
+
     censored_values.sort_by(|a, b| {
         a.relation
             .cmp(&b.relation)
@@ -1235,6 +1291,7 @@ fn build_group(
         n_exact,
         n_censored,
         n_unknown_relation: n_unknown,
+        n_without_value_or_bound,
         n_missing_value: n_missing,
         n_validity_flagged: n_flagged,
         n_potential_duplicate: n_duplicate,
@@ -1283,7 +1340,7 @@ fn build_notes(
         notes.extend(spelling_note(filters));
     }
 
-    // What kind of evidence each section holds, for the sections on show.
+    // How many rows each section holds, whatever --limit shows.
     for section in Section::ALL {
         let rows = groups.iter().filter(|g| g.section == section).count();
         if rows > 0 {
@@ -1411,6 +1468,13 @@ fn build_notes(
         ));
     }
 
+    let reciprocal = groups.iter().filter(|g| g.key.is_reciprocal()).count();
+    if reciprocal > 0 {
+        notes.push(format!(
+            "{reciprocal} row(s) are in a reciprocal unit such as M-1, usually an association constant: a larger value means tighter binding, the opposite of the other rows. They are shown as ChEMBL records them, never converted."
+        ));
+    }
+
     let conditions = |types: [&str; 4]| -> bool {
         groups
             .iter()
@@ -1445,14 +1509,12 @@ fn build_notes(
 
 /// What one section holds, and how many rows of it the report has.
 ///
-/// Built in one place so a filter applied after the notes (such as
-/// `--assay-confidence`) can restate the count without the two disagreeing.
+/// The table already says what each section means, above its rows, so this
+/// gives only the count. Built in one place so a filter applied after the
+/// notes (such as `--assay-confidence`) can restate the count without the two
+/// disagreeing.
 pub fn section_note(section: Section, rows: usize) -> String {
-    format!(
-        "{rows} row(s) under \"{}\": {}.",
-        section.heading(),
-        section.describe()
-    )
+    format!("{rows} row(s) under \"{}\".", section.heading())
 }
 
 /// A warning about case when a filter named a type whose spelling is not
@@ -1672,6 +1734,13 @@ mod tests {
         let kind = TargetKind::parse(Some("NUCLEIC-ACID"));
         assert!(!kind.section().describe().contains("has not tied"));
         assert!(kind.section().describe().contains("not a single protein"));
+        // ChEMBL calls one of these just "Nucleic Acid".
+        assert!(!kind.section().describe().contains("named molecule"));
+        assert!(
+            kind.section()
+                .describe()
+                .contains("only the kind of molecule")
+        );
     }
 
     #[test]
@@ -1718,11 +1787,7 @@ mod tests {
         let analysis = analyse(&records, "CHEMBL941", &kinds, &Filters::default());
 
         let note = section_note(Section::Molecules, 3);
-        assert_eq!(
-            note,
-            "3 row(s) under \"Other molecular targets\": potency at a named molecule that is not \
-             a single protein, such as a nucleic acid, lipid, metal, sugar or small molecule."
-        );
+        assert_eq!(note, "3 row(s) under \"Other molecular targets\".");
         assert!(analysis.notes.contains(&note), "{:?}", analysis.notes);
 
         let shown: Vec<Section> = crate::ui::shown_rows(&analysis.groups, 2)
@@ -1739,6 +1804,104 @@ mod tests {
             ],
             "two of the three, between the proteins and the cells"
         );
+    }
+
+    /// The record counts a consumer may add up, and the ones they may not.
+    #[test]
+    fn every_record_is_counted_once_by_its_relation() {
+        let valueless = |id: i64, relation: &str, comment: Option<&str>| {
+            with(record(id, "CHEMBL1862", "B", "IC50", relation, None), |r| {
+                r.activity_comment = comment.map(str::to_string)
+            })
+        };
+        let records = vec![
+            // With a value: exact, a bound, and no usable relation.
+            record(1, "CHEMBL1862", "B", "IC50", "=", Some(10.0)),
+            record(2, "CHEMBL1862", "B", "IC50", ">", Some(10_000.0)),
+            record(3, "CHEMBL1862", "B", "IC50", "~", Some(10.0)),
+            record(4, "CHEMBL1862", "B", "IC50", "", Some(10.0)),
+            // An inactive result that does carry a number.
+            with(
+                record(5, "CHEMBL1862", "B", "IC50", "=", Some(20_000.0)),
+                |r| r.activity_comment = Some("Not active".to_string()),
+            ),
+            // Without one: inactive or not, a bound or not.
+            valueless(6, ">", Some("Not active")),
+            valueless(7, "", Some("Not active")),
+            valueless(8, ">", None),
+            valueless(9, "", None),
+            // '=' with nothing after it is not an exact value.
+            valueless(10, "=", None),
+        ];
+        let analysis = analyse(&records, "CHEMBL941", &kinds(), &Filters::default());
+        assert_eq!(analysis.groups.len(), 1);
+        let group = &analysis.groups[0];
+
+        assert_eq!(group.n_exact, 2);
+        assert_eq!(group.n_censored, 3, "with a number or without");
+        assert_eq!(group.n_unknown_relation, 2);
+        assert_eq!(group.n_without_value_or_bound, 3, "inactive or not");
+        assert_eq!(
+            group.n_exact
+                + group.n_censored
+                + group.n_unknown_relation
+                + group.n_without_value_or_bound,
+            group.n_records,
+        );
+        // These two overlap the four, and each other not at all.
+        assert_eq!(group.n_inactive, 3);
+        assert_eq!(group.n_missing_value, 3, "records 8, 9 and 10");
+    }
+
+    #[test]
+    fn only_a_reciprocal_concentration_is_read_as_one() {
+        for unit in [
+            "M-1", " M-1 ", "uM-1", "mM-1", "nM-1", "M^-1", "M^(-1)", "M⁻¹", "1/M", "/uM", "/M",
+            "10'5/M", "10'5 M-1", "10^4 M-1", "10'-3/nM",
+        ] {
+            assert!(is_per_molar(unit), "{unit:?}");
+        }
+        // Concentrations, rates, lengths, and things that are not units. ChEMBL
+        // records Ki and Kd in `s-1` too, where larger is not tighter.
+        for unit in [
+            "nM", "M", "ug.mL-1", "ug.mL-2", "s-1", "min-1", "M-1 s-1", "M-1.s-1", "/M/s", "mm-1",
+            "cm-1", "10'-11uM", "10'5", "%", "-1", "/", "1/", "", "M-2", "L-1", "kM-1",
+        ] {
+            assert!(!is_per_molar(unit), "{unit:?}");
+        }
+    }
+
+    #[test]
+    fn a_reciprocal_row_says_larger_is_tighter_and_is_not_converted() {
+        let records = vec![
+            record(1, "CHEMBL345", "B", "Ki", "=", Some(10.0)),
+            with(record(2, "CHEMBL345", "B", "Ki", "=", Some(2.0e6)), |r| {
+                r.units = Some("M-1".to_string())
+            }),
+        ];
+        let analysis = analyse(&records, "CHEMBL941", &kinds(), &Filters::default());
+        let medians: Vec<(Option<&str>, bool, f64)> = analysis
+            .groups
+            .iter()
+            .map(|g| {
+                (
+                    g.key.units.as_deref(),
+                    g.key.is_reciprocal(),
+                    g.summary.as_ref().expect("a median").median,
+                )
+            })
+            .collect();
+        assert!(medians.contains(&(Some("M-1"), true, 2.0e6)), "{medians:?}");
+        assert!(medians.contains(&(Some("nM"), false, 10.0)), "{medians:?}");
+        let notes = analysis.notes.join("\n");
+        assert!(
+            notes.contains("1 row(s) are in a reciprocal unit")
+                && notes.contains("a larger value means tighter binding"),
+            "{notes}"
+        );
+
+        let plain = analyse(&records[..1], "CHEMBL941", &kinds(), &Filters::default());
+        assert!(!plain.notes.join("\n").contains("reciprocal"));
     }
 
     #[test]
@@ -1799,14 +1962,29 @@ mod tests {
             assert!(!group.target_kind.is_one_protein(), "{:?}", group.section);
         }
 
-        let notes = analysis.notes.join("\n");
+        // Each section is counted once in the notes. What it means is said
+        // above its rows, and not again here.
+        for section in Section::ALL {
+            let rows = order.iter().filter(|(s, _, _)| *s == section).count();
+            assert!(
+                analysis.notes.contains(&section_note(section, rows)),
+                "{section:?}: {:?}",
+                analysis.notes
+            );
+            assert!(
+                !analysis.notes.join("\n").contains(section.describe()),
+                "{section:?} is described again"
+            );
+        }
         assert!(
-            notes.contains("a cell or organism readout, not a potency at a target"),
-            "{notes}"
+            Section::Phenotypic
+                .describe()
+                .contains("a cell or organism readout, not a potency at a target")
         );
         assert!(
-            notes.contains("the target type was not looked up"),
-            "{notes}"
+            Section::UnknownType
+                .describe()
+                .contains("the target type was not looked up")
         );
     }
 

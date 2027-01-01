@@ -10,7 +10,7 @@ pub mod tui;
 
 use crate::analysis::{ActivityGroup, GroupKey, Section};
 use crate::util::truncate_middle;
-use chembl_api::ActivityRecord;
+use chembl_api::{ActivityRecord, AssayType};
 
 /// A single measurement with its relation, as ChEMBL reports it: not rounded.
 pub(crate) fn exact_value(record: &ActivityRecord) -> String {
@@ -24,6 +24,23 @@ pub(crate) fn exact_value(record: &ActivityRecord) -> String {
         value.to_string()
     };
     format!("{} {number}", record.relation.symbol())
+}
+
+/// The one-letter assay type for a table, or a dash where ChEMBL records none:
+/// `U` is a code ChEMBL assigns, so it does not stand for a missing one.
+pub(crate) fn assay_code(assay_type: &AssayType) -> &str {
+    match assay_type.code() {
+        "" => "—",
+        code => code,
+    }
+}
+
+/// The assay type in words, to follow "assay".
+pub(crate) fn assay_name(assay_type: &AssayType) -> String {
+    match assay_type.code() {
+        "" => "type not recorded".to_string(),
+        _ => assay_type.to_string(),
+    }
 }
 
 /// A target's name with its mutant form in brackets, in at most `width`

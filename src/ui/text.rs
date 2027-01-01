@@ -7,10 +7,10 @@ use crate::analysis::{
     is_reported_inactive,
 };
 use crate::app::{DataSource, Report};
-use crate::ui::{RenderOptions, exact_value, shown_rows, target_label};
+use crate::ui::{RenderOptions, assay_code, assay_name, exact_value, shown_rows, target_label};
 use crate::util::{
     canonical_activity_type, format_age, format_property, format_utc, format_value, printable,
-    truncate,
+    truncate, truncate_middle,
 };
 use crate::{CITATION_DATABASE, LICENSE_NAME, LICENSE_URL};
 use chembl_api::Compound;
@@ -270,6 +270,11 @@ fn render_groups(out: &mut Page, report: &Report, options: &RenderOptions) {
             let mut row = cells.clone();
             row[TARGET] = target_label(&group.key, widths[TARGET]);
             row[ORGANISM] = truncate(&row[ORGANISM], widths[ORGANISM]);
+            // Only past the cap. The end is kept, since that is where types
+            // like "... Increase - Activity Score" differ.
+            for column in [TYPE, UNIT] {
+                row[column] = truncate_middle(&row[column], widths[column]);
+            }
             push_row(out, &row, &widths, optional);
         }
         let total = groups.iter().filter(|g| g.section == section).count();
@@ -291,6 +296,18 @@ fn render_groups(out: &mut Page, report: &Report, options: &RenderOptions) {
         out,
         "       ½ fewer than half the records gave a measurable number, the rest being bounds or inactives, so the median is biased towards potency · ↔ values too widely spread for a median"
     );
+    if shown.iter().any(|group| group.key.is_reciprocal()) {
+        let _ = writeln!(
+            out,
+            "       ↑ reciprocal unit such as M-1, usually an association constant: a larger value means tighter binding, the opposite of the other rows"
+        );
+    }
+    if shown
+        .iter()
+        .any(|group| group.key.assay_type.code().is_empty())
+    {
+        let _ = writeln!(out, "ASSAY  — ChEMBL records no assay type");
+    }
     if optional.confidence {
         let _ = writeln!(
             out,
@@ -302,6 +319,8 @@ fn render_groups(out: &mut Page, report: &Report, options: &RenderOptions) {
 const COLUMNS: usize = 13;
 const TARGET: usize = 0;
 const ORGANISM: usize = 2;
+const TYPE: usize = 4;
+const UNIT: usize = 5;
 /// Left out of the table when no row has a value.
 const PCHEMBL: usize = 8;
 /// Left out unless --assay-confidence asked for it.
@@ -324,8 +343,9 @@ const HEADINGS: [&str; COLUMNS] = [
     "CONF",
     "FLAGS",
 ];
-/// Widths used when there is room. The names take what they need, up to this.
-const FULL_WIDTHS: [usize; COLUMNS] = [34, 14, 18, 5, 6, 6, 4, 10, 7, 21, 21, 5, 0];
+/// Widths used when there is room. The names, types and units take what they
+/// need, up to this.
+const FULL_WIDTHS: [usize; COLUMNS] = [34, 14, 18, 5, 24, 28, 4, 10, 7, 21, 21, 5, 0];
 /// Names are not shortened below this; a narrower terminal wraps the lines.
 const SHORTEST_TARGET: usize = 16;
 const SHORTEST_ORGANISM: usize = 8;
@@ -359,9 +379,9 @@ fn row_cells(group: &ActivityGroup) -> [String; COLUMNS] {
         target_label(key, usize::MAX),
         truncate(&key.target.chembl_id, 14),
         key.target.organism_label().to_string(),
-        key.assay_type.code().to_string(),
-        truncate(&canonical_activity_type(&key.standard_type), 6),
-        truncate(key.units.as_deref().unwrap_or("none"), 6),
+        assay_code(&key.assay_type).to_string(),
+        canonical_activity_type(&key.standard_type),
+        key.units.as_deref().unwrap_or("none").to_string(),
         n,
         median,
         group
@@ -384,7 +404,8 @@ fn row_cells(group: &ActivityGroup) -> [String; COLUMNS] {
 
 /// The usual widths, or narrower ones when the table would not fit `limit`.
 /// Padding goes first, then the organism and the target are shortened.
-/// Numbers and IDs never are.
+/// Numbers, IDs, types and units never are: a unit cut short can read as a
+/// different one.
 /// Which of the columns that are not always useful are on show.
 #[derive(Debug, Clone, Copy)]
 struct Optional {
@@ -422,7 +443,7 @@ fn column_widths(
             .unwrap_or(0)
     });
     let mut widths = FULL_WIDTHS;
-    for column in [TARGET, ORGANISM] {
+    for column in [TARGET, ORGANISM, TYPE, UNIT] {
         widths[column] = content[column].min(FULL_WIDTHS[column]);
     }
 
@@ -473,6 +494,10 @@ fn push_row(
 /// The compact FLAGS column, shared with the interactive explorer.
 pub(crate) fn flags(group: &ActivityGroup) -> String {
     let mut parts: Vec<String> = Vec::new();
+    // First, since a narrow window cuts the end: it reverses how the row reads.
+    if group.key.is_reciprocal() {
+        parts.push("↑".to_string());
+    }
     if group.n_censored > 0 {
         parts.push(format!(">{}", group.n_censored));
     }
@@ -529,7 +554,7 @@ fn render_records(out: &mut Page, report: &Report, options: &RenderOptions) {
             target_label(&group.key, usize::MAX),
             group.key.target.chembl_id,
             group.target_kind.label(),
-            group.key.assay_type,
+            assay_name(&group.key.assay_type),
             canonical_activity_type(&group.key.standard_type),
             group.key.units.as_deref().unwrap_or("no units")
         );
@@ -674,6 +699,7 @@ mod tests {
                 fetched_at: crate::util::now_unix(),
                 cache_path: None,
             },
+            confidence_filter: None,
             warnings: Vec::new(),
         }
     }
@@ -869,6 +895,135 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("--limit applies to each section"), "{text}");
+        // What a section means is said once, above its rows; the notes only
+        // count it.
+        for section in [Section::Proteins, Section::Phenotypic] {
+            assert_eq!(text.matches(section.describe()).count(), 1, "{text}");
+            assert_eq!(text.matches(section.heading()).count(), 2, "{text}");
+        }
+    }
+
+    /// The cells of the row whose target name starts with `name`.
+    fn row<'a>(text: &'a str, name: &str) -> Vec<&'a str> {
+        text.lines()
+            .find(|line| line.starts_with(name))
+            .expect("the row")
+            .split_whitespace()
+            .collect()
+    }
+
+    #[test]
+    fn types_and_units_are_shown_in_full() {
+        let measured = |kind: &str, unit: &str| {
+            let one = with(record(1, "=", Some(40.0)), |r| {
+                r.standard_type = kind.to_string();
+                r.units = Some(unit.to_string());
+                r.target = target("CHEMBL1", "KB");
+            });
+            let mut report = report_from(vec![one.clone()]);
+            let all = Filters {
+                activity_types: Vec::new(),
+                ..Filters::default()
+            };
+            report.analysis = analyse(&[one], "CHEMBL941", &kinds(), &all);
+            report
+        };
+        // In characters, since `…` is several bytes.
+        let column = |line: &str, cell: &str| {
+            let at = line.find(cell).expect("the cell");
+            line[..at].chars().count()
+        };
+        for (kind, unit) in [
+            ("IC50", "ug.mL-1"),
+            ("IC50", "ug.mL-2"),
+            ("IC50", "10'-11uM"),
+            ("Inhibition", "%"),
+            ("Activity", "nM"),
+            ("Potency", "nM"),
+            ("Ratio", "pM.(10e6*cells)-1.min-1"),
+        ] {
+            // A narrow terminal shortens the names, never these.
+            for width in [None, Some(60)] {
+                let text = render(
+                    &measured(kind, unit),
+                    &RenderOptions {
+                        width,
+                        ..RenderOptions::default()
+                    },
+                );
+                let cells = row(&text, "KB");
+                assert!(
+                    cells.contains(&kind) && cells.contains(&unit),
+                    "{width:?} {cells:?}"
+                );
+                // The heading still sits over its column.
+                let heading = text
+                    .lines()
+                    .find(|line| line.starts_with("TARGET "))
+                    .expect("a heading");
+                let line = text
+                    .lines()
+                    .find(|line| line.starts_with("KB"))
+                    .expect("the row");
+                assert_eq!(column(heading, "UNIT"), column(line, unit), "{text}");
+            }
+        }
+        // A longer string than any unit should be does not push the numbers
+        // off the screen, and keeps the end that may tell it from another.
+        let long = format!("{}-1", "x".repeat(500));
+        let text = render(&measured("IC50", &long), &RenderOptions::default());
+        let cells = row(&text, "KB");
+        let unit = cells.iter().find(|cell| cell.contains('…')).expect("cut");
+        assert!(
+            unit.chars().count() == 28 && unit.ends_with("x-1"),
+            "{unit}"
+        );
+    }
+
+    #[test]
+    fn a_missing_assay_type_is_a_dash_with_a_legend() {
+        let missing = with(record(1, "=", Some(40.0)), |r| {
+            r.target = target("CHEMBL1", "KB");
+            r.assay_type = AssayType::Other(String::new());
+        });
+        let unassigned = with(record(2, "=", Some(40.0)), |r| {
+            r.target = target("CHEMBL2", "HT-29");
+            r.assay_type = AssayType::Unassigned;
+        });
+        let options = RenderOptions {
+            show_records: true,
+            ..RenderOptions::default()
+        };
+        let text = render(&report_from(vec![missing, unassigned.clone()]), &options);
+        // Name, ID, a two-word organism, then the assay type.
+        assert_eq!(row(&text, "KB")[4], "—", "{text}");
+        assert_eq!(row(&text, "HT-29")[4], "U", "ChEMBL's own code stays");
+        assert!(
+            text.contains("ASSAY  — ChEMBL records no assay type"),
+            "{text}"
+        );
+        assert!(text.contains("assay type not recorded ·"), "{text}");
+
+        let text = render(&report_from(vec![unassigned]), &options);
+        assert!(!text.contains("records no assay type"), "{text}");
+    }
+
+    #[test]
+    fn a_reciprocal_unit_is_flagged_with_a_legend() {
+        let constant = with(record(1, "=", Some(2.0e6)), |r| {
+            r.standard_type = "Ki".to_string();
+            r.units = Some("M-1".to_string());
+        });
+        let text = render(&report_from(vec![constant]), &RenderOptions::default());
+        let cells = row(&text, "Tyrosine");
+        assert!(
+            cells.contains(&"↑") && cells.contains(&"2.000e6"),
+            "{cells:?}"
+        );
+        assert!(text.contains("↑ reciprocal unit such as M-1"), "{text}");
+
+        let plain = report_from(vec![record(1, "=", Some(40.0))]);
+        assert!(!render(&plain, &RenderOptions::default()).contains('↑'));
     }
 
     #[test]

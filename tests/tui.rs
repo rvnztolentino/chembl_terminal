@@ -6,7 +6,7 @@ mod support;
 
 use std::time::Duration;
 
-use chembl_api::{ChemblClient, ClientConfig, TargetRef};
+use chembl_api::{AssayType, ChemblClient, ClientConfig, TargetRef};
 use chembl_terminal::analysis::{ActivityGroup, CensoredPolicy, Filters};
 use chembl_terminal::app::{
     DataSource, Loaded, ProteinInfo, RunOptions, TargetProteinInfo, load_compound,
@@ -425,6 +425,34 @@ fn the_last_measurement_type_cannot_be_switched_off() {
         ["Ki", "EC50"],
         "the display order does not depend on the order of toggling"
     );
+}
+
+#[test]
+fn a_missing_assay_type_and_a_reciprocal_unit_are_explained() {
+    let mut loaded = loaded();
+    loaded.records.truncate(1);
+    let record = &mut loaded.records[0];
+    record.assay_type = AssayType::Other(String::new());
+    record.standard_type = "Ki".to_string();
+    record.units = Some("M-1".to_string());
+    let mut explorer = Explorer::new(loaded, Filters::default());
+
+    for width in [80, 100, 160] {
+        let text = screen(&mut explorer, width, 30);
+        let row = text.lines().find(|line| line.contains('▶')).expect("a row");
+        assert!(row.contains(" —  ") && row.contains("M-1"), "{text}");
+        assert!(row.contains('↑'), "{text}");
+        // The end of this line may be cut off at 80 columns.
+        assert!(text.contains("assay type not rec"), "{text}");
+        assert!(
+            text.contains("larger usually means tighter binding"),
+            "{text}"
+        );
+    }
+    // The filter list names it too, rather than showing an empty line.
+    press(&mut explorer, KeyCode::Char('f'));
+    let text = screen(&mut explorer, 100, 40);
+    assert!(text.contains("type not recorded"), "{text}");
 }
 
 #[test]
