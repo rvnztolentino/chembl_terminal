@@ -163,7 +163,8 @@ impl GroupKey {
 /// ChEMBL calls everything an activity was recorded against a "target",
 /// including cell lines, whole organisms and rows it has not checked. Only a
 /// single protein or a defined complex supports a statement about potency at
-/// a named protein.
+/// a named protein: a group of complexes does not say which one was assayed,
+/// and DNA, a lipid or a metal is a molecular target but not a protein.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 #[non_exhaustive]
@@ -172,14 +173,29 @@ pub enum TargetKind {
     ProteinComplex,
     ChimericProtein,
     ProteinFamily,
+    /// Several complexes, where the record does not say which was assayed.
+    ProteinComplexGroup,
+    NucleicAcid,
+    /// Protein and nucleic acid together, such as a ribosome.
+    ProteinNucleicAcidComplex,
+    SmallMolecule,
+    Oligosaccharide,
+    Macromolecule,
+    Lipid,
+    Metal,
     CellLine,
     Organism,
     Tissue,
     Subcellular,
+    /// An effect rather than a thing, such as hepatotoxicity.
+    Phenotype,
     Admet,
     Unchecked,
     NonMolecular,
-    /// A `target_type` ChEMBL introduced after this was written.
+    /// ChEMBL's own `UNKNOWN`: it was looked up, and ChEMBL says the target is
+    /// not identified. Not the same fact as [`TargetKind::Unknown`].
+    UnknownToChembl,
+    /// A `target_type` this tool does not recognise, kept as ChEMBL wrote it.
     Other(String),
     /// Not looked up, or ChEMBL reported none.
     Unknown,
@@ -193,18 +209,28 @@ impl TargetKind {
         };
         match raw.to_ascii_uppercase().as_str() {
             "SINGLE PROTEIN" => Self::SingleProtein,
-            "PROTEIN COMPLEX" | "PROTEIN COMPLEX GROUP" => Self::ProteinComplex,
+            "PROTEIN COMPLEX" => Self::ProteinComplex,
             "CHIMERIC PROTEIN" => Self::ChimericProtein,
             "PROTEIN FAMILY" | "PROTEIN-PROTEIN INTERACTION" | "SELECTIVITY GROUP" => {
                 Self::ProteinFamily
             }
+            "PROTEIN COMPLEX GROUP" => Self::ProteinComplexGroup,
+            "NUCLEIC-ACID" => Self::NucleicAcid,
+            "PROTEIN NUCLEIC-ACID COMPLEX" => Self::ProteinNucleicAcidComplex,
+            "SMALL MOLECULE" => Self::SmallMolecule,
+            "OLIGOSACCHARIDE" => Self::Oligosaccharide,
+            "MACROMOLECULE" => Self::Macromolecule,
+            "LIPID" => Self::Lipid,
+            "METAL" => Self::Metal,
             "CELL-LINE" => Self::CellLine,
             "ORGANISM" => Self::Organism,
             "TISSUE" => Self::Tissue,
             "SUBCELLULAR" => Self::Subcellular,
+            "PHENOTYPE" => Self::Phenotype,
             "ADMET" => Self::Admet,
             "UNCHECKED" => Self::Unchecked,
             "NON-MOLECULAR" | "NO TARGET" | "UNDEFINED" => Self::NonMolecular,
+            "UNKNOWN" => Self::UnknownToChembl,
             _ => Self::Other(raw.to_string()),
         }
     }
@@ -214,14 +240,23 @@ impl TargetKind {
         match self {
             Self::SingleProtein | Self::ProteinComplex => Section::Proteins,
             Self::ChimericProtein => Section::Chimeric,
-            Self::ProteinFamily => Section::Families,
-            Self::CellLine | Self::Organism | Self::Tissue | Self::Subcellular => {
-                Section::Phenotypic
-            }
-            Self::Admet | Self::Unchecked | Self::NonMolecular | Self::Other(_) => {
+            Self::ProteinFamily | Self::ProteinComplexGroup => Section::Families,
+            Self::NucleicAcid
+            | Self::ProteinNucleicAcidComplex
+            | Self::SmallMolecule
+            | Self::Oligosaccharide
+            | Self::Macromolecule
+            | Self::Lipid
+            | Self::Metal => Section::Molecules,
+            Self::CellLine
+            | Self::Organism
+            | Self::Tissue
+            | Self::Subcellular
+            | Self::Phenotype => Section::Phenotypic,
+            Self::Admet | Self::Unchecked | Self::NonMolecular | Self::UnknownToChembl => {
                 Section::Unverified
             }
-            Self::Unknown => Section::UnknownType,
+            Self::Other(_) | Self::Unknown => Section::UnknownType,
         }
     }
 
@@ -232,32 +267,52 @@ impl TargetKind {
             Self::ProteinComplex => "protein complex",
             Self::ChimericProtein => "chimeric protein",
             Self::ProteinFamily => "protein family",
+            Self::ProteinComplexGroup => "protein complex group",
+            Self::NucleicAcid => "nucleic acid",
+            Self::ProteinNucleicAcidComplex => "protein nucleic-acid complex",
+            Self::SmallMolecule => "small molecule",
+            Self::Oligosaccharide => "oligosaccharide",
+            Self::Macromolecule => "macromolecule",
+            Self::Lipid => "lipid",
+            Self::Metal => "metal",
             Self::CellLine => "cell line",
             Self::Organism => "organism",
             Self::Tissue => "tissue",
             Self::Subcellular => "subcellular",
+            Self::Phenotype => "phenotype",
             Self::Admet => "ADMET",
             Self::Unchecked => "unchecked",
             Self::NonMolecular => "non-molecular",
+            Self::UnknownToChembl => "unknown to ChEMBL",
             Self::Other(raw) => raw,
             Self::Unknown => "type unknown",
         }
     }
 
-    /// A few characters for a narrow column.
+    /// At most six characters, for a narrow column.
     pub fn short(&self) -> &str {
         match self {
             Self::SingleProtein => "prot",
             Self::ProteinComplex => "cplx",
             Self::ChimericProtein => "chim",
             Self::ProteinFamily => "fam",
+            Self::ProteinComplexGroup => "cgrp",
+            Self::NucleicAcid => "nucl",
+            Self::ProteinNucleicAcidComplex => "pnuc",
+            Self::SmallMolecule => "smol",
+            Self::Oligosaccharide => "sugar",
+            Self::Macromolecule => "macro",
+            Self::Lipid => "lipid",
+            Self::Metal => "metal",
             Self::CellLine => "cell",
             Self::Organism => "org",
             Self::Tissue => "tiss",
             Self::Subcellular => "subc",
+            Self::Phenotype => "pheno",
             Self::Admet => "admet",
             Self::Unchecked => "unchk",
             Self::NonMolecular => "nonmol",
+            Self::UnknownToChembl => "unkn",
             Self::Other(_) => "other",
             Self::Unknown => "?",
         }
@@ -277,21 +332,27 @@ pub enum Section {
     Proteins,
     /// A fusion construct, such as Bcr/Abl.
     Chimeric,
-    /// A family, where the record does not say which member.
+    /// A family or a group of complexes, where the record does not say which
+    /// member.
     Families,
+    /// A named molecular target that is not a single protein, such as DNA or a
+    /// ribosome.
+    Molecules,
     /// Cells, organisms or tissue: a phenotypic readout.
     Phenotypic,
-    /// ChEMBL has not tied these to a molecular target.
+    /// ChEMBL has not tied these to an identified molecular target.
     Unverified,
-    /// The type was not looked up, or ChEMBL reported none.
+    /// The type was not looked up, ChEMBL reported none, or it is one this
+    /// tool does not recognise.
     UnknownType,
 }
 
 impl Section {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Proteins,
         Self::Chimeric,
         Self::Families,
+        Self::Molecules,
         Self::Phenotypic,
         Self::Unverified,
         Self::UnknownType,
@@ -301,9 +362,10 @@ impl Section {
         match self {
             Self::Proteins => "Single proteins and complexes",
             Self::Chimeric => "Chimeric proteins",
-            Self::Families => "Protein families",
+            Self::Families => "Protein families and complex groups",
+            Self::Molecules => "Other molecular targets",
             Self::Phenotypic => "Cells, organisms and tissue",
-            Self::Unverified => "Unchecked, ADMET and non-molecular",
+            Self::Unverified => "Unchecked, unknown, ADMET and non-molecular",
             Self::UnknownType => "Target type not known",
         }
     }
@@ -313,14 +375,24 @@ impl Section {
         match self {
             Self::Proteins => "potency at the named protein",
             Self::Chimeric => "potency at a fusion construct, not at either protein on its own",
-            Self::Families => "a family, so the record does not say which member was measured",
+            Self::Families => {
+                "a family or a group of complexes, so the record does not say which member was \
+                 measured"
+            }
+            Self::Molecules => {
+                "potency at a named molecule that is not a single protein, such as a nucleic \
+                 acid, lipid, metal, sugar or small molecule"
+            }
             Self::Phenotypic => {
                 "a cell or organism readout, not a potency at a target: it depends on \
                  uptake, efflux, growth and anything else the cell does"
             }
-            Self::Unverified => "ChEMBL has not tied these records to a molecular target",
+            Self::Unverified => {
+                "ChEMBL has not tied these records to an identified molecular target"
+            }
             Self::UnknownType => {
-                "the target type was not looked up, so the kind of evidence is unknown"
+                "the target type was not looked up, or ChEMBL reports a type this tool does not \
+                 recognise, so the kind of evidence is unknown"
             }
         }
     }
@@ -1472,6 +1544,190 @@ mod tests {
         }
     }
 
+    /// Every `target_type` ChEMBL uses, and what this tool reads it as.
+    const CHEMBL_TARGET_TYPES: [(&str, TargetKind, Section); 26] = [
+        (
+            "SINGLE PROTEIN",
+            TargetKind::SingleProtein,
+            Section::Proteins,
+        ),
+        (
+            "PROTEIN COMPLEX",
+            TargetKind::ProteinComplex,
+            Section::Proteins,
+        ),
+        (
+            "CHIMERIC PROTEIN",
+            TargetKind::ChimericProtein,
+            Section::Chimeric,
+        ),
+        (
+            "PROTEIN FAMILY",
+            TargetKind::ProteinFamily,
+            Section::Families,
+        ),
+        (
+            "PROTEIN-PROTEIN INTERACTION",
+            TargetKind::ProteinFamily,
+            Section::Families,
+        ),
+        (
+            "SELECTIVITY GROUP",
+            TargetKind::ProteinFamily,
+            Section::Families,
+        ),
+        (
+            "PROTEIN COMPLEX GROUP",
+            TargetKind::ProteinComplexGroup,
+            Section::Families,
+        ),
+        ("NUCLEIC-ACID", TargetKind::NucleicAcid, Section::Molecules),
+        (
+            "PROTEIN NUCLEIC-ACID COMPLEX",
+            TargetKind::ProteinNucleicAcidComplex,
+            Section::Molecules,
+        ),
+        (
+            "SMALL MOLECULE",
+            TargetKind::SmallMolecule,
+            Section::Molecules,
+        ),
+        (
+            "OLIGOSACCHARIDE",
+            TargetKind::Oligosaccharide,
+            Section::Molecules,
+        ),
+        (
+            "MACROMOLECULE",
+            TargetKind::Macromolecule,
+            Section::Molecules,
+        ),
+        ("LIPID", TargetKind::Lipid, Section::Molecules),
+        ("METAL", TargetKind::Metal, Section::Molecules),
+        ("CELL-LINE", TargetKind::CellLine, Section::Phenotypic),
+        ("ORGANISM", TargetKind::Organism, Section::Phenotypic),
+        ("TISSUE", TargetKind::Tissue, Section::Phenotypic),
+        ("SUBCELLULAR", TargetKind::Subcellular, Section::Phenotypic),
+        ("PHENOTYPE", TargetKind::Phenotype, Section::Phenotypic),
+        ("ADMET", TargetKind::Admet, Section::Unverified),
+        ("UNCHECKED", TargetKind::Unchecked, Section::Unverified),
+        (
+            "NON-MOLECULAR",
+            TargetKind::NonMolecular,
+            Section::Unverified,
+        ),
+        ("NO TARGET", TargetKind::NonMolecular, Section::Unverified),
+        ("UNDEFINED", TargetKind::NonMolecular, Section::Unverified),
+        ("UNKNOWN", TargetKind::UnknownToChembl, Section::Unverified),
+        ("", TargetKind::Unknown, Section::UnknownType),
+    ];
+
+    #[test]
+    fn every_chembl_target_type_has_a_kind_and_a_section() {
+        for (raw, kind, section) in CHEMBL_TARGET_TYPES {
+            for spelling in [raw.to_string(), raw.to_lowercase(), format!(" {raw} ")] {
+                let parsed = TargetKind::parse(Some(&spelling));
+                assert_eq!(parsed, kind, "{spelling:?}");
+                assert_eq!(parsed.section(), section, "{spelling:?}");
+            }
+            // The interactive view's KIND column is six characters wide.
+            assert!(kind.short().chars().count() <= 6, "{raw:?}");
+            // Only the first section may be called potency at a named protein.
+            assert_eq!(
+                kind.is_one_protein(),
+                section == Section::Proteins,
+                "{raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_group_of_complexes_is_not_a_named_protein() {
+        let group = TargetKind::parse(Some("PROTEIN COMPLEX GROUP"));
+        assert!(!group.is_one_protein());
+        assert_eq!(group.section(), Section::Families);
+        assert_eq!(group.label(), "protein complex group");
+        assert!(group.section().describe().contains("group of complexes"));
+
+        let complex = TargetKind::parse(Some("PROTEIN COMPLEX"));
+        assert!(complex.is_one_protein());
+        assert_eq!(complex.section(), Section::Proteins);
+    }
+
+    #[test]
+    fn a_molecular_target_that_is_not_a_protein_is_not_called_untargeted() {
+        let kind = TargetKind::parse(Some("NUCLEIC-ACID"));
+        assert!(!kind.section().describe().contains("has not tied"));
+        assert!(kind.section().describe().contains("not a single protein"));
+    }
+
+    #[test]
+    fn an_unrecognised_type_is_unknown_rather_than_untargeted() {
+        let kind = TargetKind::parse(Some("Something New"));
+        assert_eq!(kind, TargetKind::Other("Something New".to_string()));
+        assert_eq!(kind.label(), "Something New", "kept as ChEMBL wrote it");
+        assert_eq!(kind.section(), Section::UnknownType);
+        assert!(kind.section().describe().contains("does not recognise"));
+    }
+
+    #[test]
+    fn unknown_to_chembl_is_not_the_same_as_not_looked_up() {
+        let chembl_says_so = TargetKind::parse(Some("UNKNOWN"));
+        let never_asked = TargetKinds::default().get("CHEMBL1");
+        assert_ne!(chembl_says_so, never_asked);
+        assert_ne!(chembl_says_so.section(), never_asked.section());
+        assert_ne!(chembl_says_so.label(), never_asked.label());
+        assert_ne!(chembl_says_so.short(), never_asked.short());
+    }
+
+    #[test]
+    fn the_sections_are_listed_in_the_order_they_sort_in() {
+        assert!(Section::ALL.is_sorted());
+        for (_, _, section) in CHEMBL_TARGET_TYPES {
+            assert!(Section::ALL.contains(&section), "{section:?}");
+        }
+    }
+
+    #[test]
+    fn the_molecules_section_is_counted_and_limited_like_any_other() {
+        let mut records: Vec<ActivityRecord> = (1..=3)
+            .map(|id| record(id, &format!("CHEMBL{id}"), "B", "IC50", "=", Some(10.0)))
+            .collect();
+        records.push(record(4, "CHEMBL4", "B", "IC50", "=", Some(10.0)));
+        records.push(record(5, "CHEMBL5", "F", "IC50", "=", Some(10.0)));
+        let kinds = kinds_of(&[
+            ("CHEMBL1", "NUCLEIC-ACID"),
+            ("CHEMBL2", "LIPID"),
+            ("CHEMBL3", "METAL"),
+            ("CHEMBL4", "SINGLE PROTEIN"),
+            ("CHEMBL5", "CELL-LINE"),
+        ]);
+        let analysis = analyse(&records, "CHEMBL941", &kinds, &Filters::default());
+
+        let note = section_note(Section::Molecules, 3);
+        assert_eq!(
+            note,
+            "3 row(s) under \"Other molecular targets\": potency at a named molecule that is not \
+             a single protein, such as a nucleic acid, lipid, metal, sugar or small molecule."
+        );
+        assert!(analysis.notes.contains(&note), "{:?}", analysis.notes);
+
+        let shown: Vec<Section> = crate::ui::shown_rows(&analysis.groups, 2)
+            .into_iter()
+            .map(|row| analysis.groups[row].section)
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                Section::Proteins,
+                Section::Molecules,
+                Section::Molecules,
+                Section::Phenotypic,
+            ],
+            "two of the three, between the proteins and the cells"
+        );
+    }
+
     #[test]
     fn rows_are_sectioned_by_what_chembl_calls_the_target() {
         let records = vec![
@@ -1486,8 +1742,10 @@ mod tests {
             record(7, "CHEMBL2111414", "B", "IC50", "=", Some(40.0)),
             record(8, "CHEMBL3879801", "U", "IC50", "=", Some(50.0)),
             record(9, "CHEMBL9999", "B", "IC50", "=", Some(60.0)),
+            record(10, "CHEMBL2311221", "B", "IC50", "=", Some(70.0)),
         ];
         let kinds = kinds_of(&[
+            ("CHEMBL2311221", "NUCLEIC-ACID"),
             ("CHEMBL1862", "SINGLE PROTEIN"),
             ("CHEMBL385", "CELL-LINE"),
             ("CHEMBL2096618", "CHIMERIC PROTEIN"),
@@ -1515,6 +1773,7 @@ mod tests {
                 (Section::Proteins, "CHEMBL1862", "IC50"),
                 (Section::Chimeric, "CHEMBL2096618", "IC50"),
                 (Section::Families, "CHEMBL2111414", "IC50"),
+                (Section::Molecules, "CHEMBL2311221", "IC50"),
                 (Section::Phenotypic, "CHEMBL385", "IC50"),
                 (Section::Unverified, "CHEMBL3879801", "IC50"),
                 // Never looked up, so never assumed to be a protein.
@@ -1523,7 +1782,9 @@ mod tests {
         );
         assert_eq!(analysis.groups[0].target_kind, TargetKind::SingleProtein);
         assert!(analysis.groups[0].target_kind.is_one_protein());
-        assert!(!analysis.groups[4].target_kind.is_one_protein());
+        for group in &analysis.groups[2..] {
+            assert!(!group.target_kind.is_one_protein(), "{:?}", group.section);
+        }
 
         let notes = analysis.notes.join("\n");
         assert!(

@@ -21,12 +21,15 @@ is shown with its sample size and spread. Medians and quartiles of
 concentrations are calculated on a log scale, everything else on a linear one.
 
 Rows are split into sections by what ChEMBL calls the target: single proteins
-and complexes, then chimeric proteins, then protein families, then cells and
-organisms, then unchecked and non-molecular rows. Only the first supports a
-statement about potency at a named protein: a chimeric row is potency at the
-fusion construct rather than at either protein alone, and a cell or organism
-row is a phenotypic readout. --limit applies to each section. A target's own
-rows stay together, with Ki and Kd before IC50 and EC50.
+and complexes, then chimeric proteins, then protein families and groups of
+complexes, then other molecular targets such as DNA, lipids and metals, then
+cells and organisms, then rows ChEMBL has not tied to an identified molecular
+target (unchecked, unknown, ADMET and non-molecular), then rows whose target
+type is not known. Only the first supports a statement about potency at a named
+protein: a chimeric row is potency at the fusion construct rather than at either
+protein alone, a family or group does not say which member was measured, and a
+cell or organism row is a phenotypic readout. --limit applies to each section. A
+target's own rows stay together, with Ki and Kd before IC50 and EC50.
 
 IC50 and EC50 depend on the conditions of the assay that produced them: for a
 kinase on the ATP concentration (Cheng-Prusoff), for cells on seeding density

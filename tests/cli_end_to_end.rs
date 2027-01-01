@@ -138,7 +138,7 @@ fn json_output_is_machine_readable_and_self_describing() {
     let value: serde_json::Value =
         serde_json::from_str(&stdout(&output)).expect("stdout is valid JSON");
 
-    assert_eq!(value["schema_version"], 5);
+    assert_eq!(value["schema_version"], 6);
     assert_eq!(value["compound"]["chembl_id"], "CHEMBL941");
     assert_eq!(value["compound"]["pref_name"], "IMATINIB");
     assert_eq!(value["provenance"]["chembl_release"], "ChEMBL_37");

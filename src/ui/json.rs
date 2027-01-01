@@ -12,10 +12,12 @@ use crate::{
     LICENSE_URL,
 };
 
-/// Bumped when the JSON changes in a breaking way. Version 4 leaves potential
-/// duplicates out of summaries unless asked, calculates concentrations on a
-/// log scale, and can carry the single records.
-pub const SCHEMA_VERSION: u32 = 5;
+/// Bumped when the JSON changes in a breaking way. Version 6 adds the section
+/// `molecules` for DNA, lipids, metals and other molecular targets that are
+/// not a single protein, which were under `unverified`; moves groups of complexes from
+/// `proteins` to `families`; and puts a `target_type` this tool does not
+/// recognise under `unknown-type`. `target_kind` names each of them.
+pub const SCHEMA_VERSION: u32 = 6;
 
 #[derive(Debug, Serialize)]
 struct Attribution {
@@ -94,11 +96,14 @@ pub fn render(report: &Report, show_records: bool) -> Result<String, serde_json:
              ('>', '<', '>=', '<=') are listed in `censored_values` and never summarised. \
              Records with no value are counted in `n_missing_value` and never interpolated. \
              `target_kind` is ChEMBL's target_type as this tool reads it, and `section` groups the rows by \
-             it: only `proteins` (one named protein or complex) supports a statement about potency at a \
-             named protein, `chimeric` is potency at a fusion construct rather than at either protein \
-             alone, `families` does not say which member was measured, `phenotypic` is a cell or \
-             organism readout, `unverified` covers unchecked, ADMET and non-molecular rows, and \
-             `unknown-type` means the type was not looked up. `n_inactive` counts records ChEMBL reports as \
+             it: only `proteins` (one named protein or defined complex) supports a statement about potency \
+             at a named protein, `chimeric` is potency at a fusion construct rather than at either protein \
+             alone, `families` is a protein family or a group of complexes and does not say which member \
+             was measured, `molecules` is potency at a named molecule that is not a single protein, \
+             such as a nucleic acid, lipid, metal, sugar or small molecule, `phenotypic` is a cell or organism \
+             readout, `unverified` covers only the unchecked, ADMET and non-molecular rows and those whose \
+             target ChEMBL itself calls unknown, and `unknown-type` means the type was not looked up, or is \
+             one this tool does not recognise, given as `target_kind.other`. `n_inactive` counts records ChEMBL reports as \
              inactive, which are results rather than missing values and are not counted in \
              `n_missing_value`; `n_without_units` counts records with no unit; only records that also carry no value are folded \
              into a row that has one, so a value recorded without units keeps a row of its own, with \
