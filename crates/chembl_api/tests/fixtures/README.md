@@ -6,7 +6,9 @@ them, so a field rename at ChEMBL fails the build instead of silently
 producing nulls.
 
 Captured on 2026-12-29 from `https://www.ebi.ac.uk/chembl/api/data`,
-ChEMBL release **ChEMBL_37** (released 2026-05-01).
+ChEMBL release **ChEMBL_37** (released 2026-05-01). `molecule_CHEMBL941_only.json`,
+`molecule_by_name_imatinib.json` and `molecule_by_synonym_gleevec.json` were
+captured again on 2027-01-02, once `molecule_structures` was asked for.
 
 - `status.json` — `/status.json`
 - `molecule_CHEMBL941.json` — `/molecule/CHEMBL941.json`, the full payload

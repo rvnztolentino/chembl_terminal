@@ -18,7 +18,7 @@ Requires Rust 1.89 or newer. No API key is needed.
 use chembl_api::{ActivityQuery, ApiError, ChemblClient, ClientConfig};
 
 fn main() -> Result<(), ApiError> {
-    // Identify your own program to ChEMBL.
+    // Identify your own program to ChEMBL, in plain ASCII.
     let config = ClientConfig::new("my_app/1.0 (+https://example.org/my_app)");
     let mut client = ChemblClient::new(config)?;
 
@@ -29,7 +29,9 @@ fn main() -> Result<(), ApiError> {
     let fetched = client.activities("CHEMBL113", &query, |_, _| {})?;
 
     for record in fetched.records.iter().filter(|r| r.has_exact_value()) {
-        println!("{:?} {:?} {}", record.value, record.units, record.target.display_name());
+        if let (Some(value), Some(units)) = (record.value, &record.units) {
+            println!("{value} {units} {}", record.target.display_name());
+        }
     }
     Ok(())
 }
@@ -57,9 +59,11 @@ confidence score.
 - `activities` includes a parent compound's salts. `molecule_chembl_id` is the
   form that was tested.
 - `assay_variant_mutation` names the mutant used, such as `T315I`.
-- `fetched.truncated` is true when `max_records` cut the results short.
-- Requests run one at a time and are retried when ChEMBL is busy. Large
-  compounds can take over a minute.
+- `max_records` is an exact limit; `fetched.truncated` is true when it cut the
+  results short. An ID ChEMBL does not know gives an empty list.
+- `canonical_smiles` is `None` when ChEMBL has no structure, as for antibodies.
+- Requests run one at a time and are retried when ChEMBL is busy. Most take
+  several seconds, and large compounds over a minute.
 - Text is returned as ChEMBL sends it. Remove control characters before printing.
 - Match the enums with a `_` arm, since they may gain variants. The returned
   structs may gain fields: end a pattern with `..`, and build one with its

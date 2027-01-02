@@ -73,7 +73,9 @@ fn only_the_fields_that_are_used_are_requested() {
         "field selection missing: {target}"
     );
     assert!(
-        target.contains("molecule_chembl_id") && target.contains("molecule_properties"),
+        target.contains("molecule_chembl_id")
+            && target.contains("molecule_properties")
+            && target.contains("molecule_structures"),
         "{target}"
     );
 }
@@ -286,7 +288,44 @@ fn max_records_stops_the_walk_and_says_the_data_is_partial() {
 
     assert!(fetched.truncated, "a cut-short walk must be reported");
     assert_eq!(fetched.total_count, Some(10_000));
-    assert!(fetched.records.len() >= 10);
+    assert_eq!(fetched.records.len(), 10, "the limit is exact");
+}
+
+#[test]
+fn max_records_is_exact_and_no_page_is_larger_than_it() {
+    let records = numbered_activities(5, "CHEMBL941", Some("CHEMBL941"));
+    let server = TestServer::start(move |target, _| filtering_reply(target, &records));
+    let mut client = ChemblClient::new(ClientConfig {
+        base_url: server.base_url(),
+        min_request_interval: Duration::from_millis(1),
+        page_size: 2,
+        ..ClientConfig::new("chembl_api-tests")
+    })
+    .expect("client");
+
+    for (max_records, held, truncated, pages) in [
+        (0, 0, true, vec![(1, 0)]),
+        (1, 1, true, vec![(1, 0)]),
+        (3, 3, true, vec![(2, 0), (2, 2)]),
+        // Everything, with nothing left behind.
+        (5, 5, false, vec![(2, 0), (2, 2), (2, 4)]),
+        (usize::MAX, 5, false, vec![(2, 0), (2, 2), (2, 4)]),
+    ] {
+        let before = pages_asked_for(&server).len();
+        let query = ActivityQuery {
+            max_records,
+            ..query()
+        };
+        let mut last_progress = None;
+        let fetched = client
+            .activities("CHEMBL941", &query, |held, _| last_progress = Some(held))
+            .expect("activities");
+        let first: Vec<i64> = (1..=held).collect();
+        assert_eq!(ids(&fetched), first, "max_records {max_records}");
+        assert_eq!(fetched.truncated, truncated, "max_records {max_records}");
+        assert_eq!(last_progress, usize::try_from(held).ok());
+        assert_eq!(pages_asked_for(&server)[before..], pages);
+    }
 }
 
 /// The `(limit, offset)` of every activity request, in order.
@@ -443,7 +482,7 @@ fn max_records_still_marks_the_data_partial_after_a_smaller_page() {
         filtering_reply(target, &records)
     });
     let mut client = client_with_retries(server.base_url(), 0);
-    for (max_records, held, truncated) in [(600, 750, true), (1_000, 1_000, false)] {
+    for (max_records, held, truncated) in [(600, 600, true), (1_000, 1_000, false)] {
         let query = ActivityQuery {
             max_records,
             ..query()
@@ -705,6 +744,17 @@ fn plain_http_is_refused_for_anything_but_loopback() {
     match outcome {
         Ok(_) => panic!("plaintext to a public host must be refused"),
         Err(error) => assert!(matches!(error, ApiError::InvalidBaseUrl { .. }), "{error}"),
+    }
+}
+
+#[test]
+fn a_user_agent_that_cannot_be_sent_is_an_error_not_a_panic() {
+    for agent in ["M\u{fc}ller/1.0", "my_app/1.0\nX-Other: 1", "my_app\u{7f}"] {
+        match ChemblClient::new(ClientConfig::new(agent)) {
+            Err(ApiError::InvalidUserAgent(refused)) => assert_eq!(refused, agent),
+            Err(error) => panic!("{agent:?}: {error}"),
+            Ok(_) => panic!("{agent:?} must be refused"),
+        }
     }
 }
 

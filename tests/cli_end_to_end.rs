@@ -141,6 +141,7 @@ fn json_output_is_machine_readable_and_self_describing() {
     assert_eq!(value["schema_version"], 6);
     assert_eq!(value["compound"]["chembl_id"], "CHEMBL941");
     assert_eq!(value["compound"]["pref_name"], "IMATINIB");
+    assert!(value["compound"]["canonical_smiles"].is_string());
     assert_eq!(value["provenance"]["chembl_release"], "ChEMBL_37");
     assert_eq!(value["provenance"]["source"], "network");
     assert_eq!(

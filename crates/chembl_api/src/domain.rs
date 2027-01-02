@@ -16,6 +16,9 @@ pub struct Compound {
     pub max_phase: Option<f64>,
     /// Parent of a salt/mixture, when ChEMBL records a hierarchy.
     pub parent_chembl_id: Option<String>,
+    /// The structure as ChEMBL's canonical SMILES. `None` when ChEMBL has no
+    /// structure for it, as for an antibody.
+    pub canonical_smiles: Option<String>,
     pub properties: CompoundProperties,
 }
 
@@ -30,6 +33,7 @@ impl Compound {
             molecule_type: None,
             max_phase: None,
             parent_chembl_id: None,
+            canonical_smiles: None,
             properties: CompoundProperties::default(),
         }
     }
@@ -498,6 +502,7 @@ mod tests {
             molecule_type: None,
             max_phase: None,
             parent_chembl_id: Some("CHEMBL941".to_string()),
+            canonical_smiles: None,
             properties: CompoundProperties::default(),
         };
         assert_eq!(compound.activity_source_id(), "CHEMBL941");

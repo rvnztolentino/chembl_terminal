@@ -3,6 +3,14 @@
 Notable changes to `chembl_api`. Versions follow
 [Semantic Versioning](https://semver.org/).
 
+## 0.1.1
+
+- Added `Compound::canonical_smiles`.
+- Fixed: `max_records` is now an exact limit. It was rounded up to a whole page,
+  so asking for 5 records could return 1,000.
+- Fixed: a `User-Agent` that is not printable ASCII is now refused with
+  `ApiError::InvalidUserAgent`. It used to panic on the first request.
+
 ## 0.1.0
 
 First release.

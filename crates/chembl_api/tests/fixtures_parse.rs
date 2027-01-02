@@ -55,10 +55,26 @@ fn a_full_molecule_response_parses_including_fields_we_ignore() {
 }
 
 #[test]
+fn a_molecule_without_a_structure_has_no_smiles() {
+    // How ChEMBL answers for a biologic such as adalimumab (CHEMBL1201580).
+    for structures in [r#"null"#, r#"{}"#, r#"{"canonical_smiles": null}"#] {
+        let json = format!(
+            r#"{{"molecule_chembl_id": "CHEMBL1201580", "molecule_structures": {structures}}}"#
+        );
+        let molecule: RawMolecule = serde_json::from_str(&json).expect("molecule parses");
+        assert_eq!(molecule.into_domain().canonical_smiles, None);
+    }
+}
+
+#[test]
 fn the_field_selected_molecule_response_parses_too() {
     let molecule: RawMolecule =
         serde_json::from_str(&fixture("molecule_CHEMBL941_only.json")).expect("molecule parses");
     let compound = molecule.into_domain();
+    assert_eq!(
+        compound.canonical_smiles.as_deref(),
+        Some("Cc1ccc(NC(=O)c2ccc(CN3CCN(C)CC3)cc2)cc1Nc1nccc(-c2cccnc2)n1")
+    );
     assert_eq!(compound.display_name(), "IMATINIB");
     assert_eq!(compound.properties.full_mwt, Some(493.62));
 }

@@ -74,10 +74,13 @@ const MIN_PAGE_SIZE: u32 = 250;
 /// Cap on a single response body (ChEMBL pages of 1000 activities are ~1 MB).
 const MAX_BODY_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Fields requested for a molecule. Keeping this list short keeps the
-/// multi-megabyte `molfile` blobs off the wire.
-const MOLECULE_FIELDS: &str =
-    "molecule_chembl_id,pref_name,molecule_type,max_phase,molecule_hierarchy,molecule_properties";
+/// Fields requested for a molecule. The SMILES is part of
+/// `molecule_structures`, which ChEMBL only sends whole, molfile included:
+/// about 3 KB a molecule.
+const MOLECULE_FIELDS: &str = concat!(
+    "molecule_chembl_id,pref_name,molecule_type,max_phase,molecule_hierarchy,",
+    "molecule_properties,molecule_structures"
+);
 
 /// Fields requested for a target or an assay looked up in bulk.
 const TARGET_FIELDS: &str = "target_chembl_id,pref_name,organism,target_type";
@@ -117,7 +120,8 @@ pub struct ClientConfig {
     /// Must be https, except for a loopback host.
     pub base_url: String,
     /// Sent verbatim with every request. Name your program and a way to
-    /// reach you.
+    /// reach you, in printable ASCII: [`ChemblClient::new`] refuses anything
+    /// else.
     pub user_agent: String,
     /// Minimum gap between two requests.
     pub min_request_interval: Duration,
@@ -166,8 +170,8 @@ pub struct ActivityQuery {
     /// ChEMBL matches them case-sensitively, so each is sent through
     /// [`canonical_standard_type`] first.
     pub standard_types: Vec<String>,
-    /// Stop fetching once this many rows are held, so one compound cannot
-    /// pull the database. Pages are kept whole, so slightly more may return.
+    /// Return at most this many records, so one compound cannot pull the
+    /// database. [`ActivityFetch::truncated`] says when there were more.
     pub max_records: usize,
 }
 
@@ -236,7 +240,7 @@ pub struct ActivityFetch {
     pub records: Vec<ActivityRecord>,
     /// `total_count` reported by ChEMBL for the query.
     pub total_count: Option<i64>,
-    /// True when `max_records` stopped the walk before the last page.
+    /// True when `max_records` left some of the records out.
     pub truncated: bool,
     /// Rows ChEMBL sent that could not be used, with the reason.
     pub skipped: Vec<(SkipReason, usize)>,
@@ -257,10 +261,14 @@ pub struct ChemblClient {
 }
 
 impl ChemblClient {
-    /// Build a client. Fails only when `base_url` is not acceptable; no
-    /// request is made.
+    /// Build a client. Fails only when `base_url` or `user_agent` is not
+    /// acceptable; no request is made.
     pub fn new(config: ClientConfig) -> Result<Self, ApiError> {
         let base = validate_base_url(&config.base_url)?;
+        // ureq panics on a header value it cannot send.
+        if !config.user_agent.bytes().all(|b| matches!(b, b' '..=b'~')) {
+            return Err(ApiError::InvalidUserAgent(config.user_agent));
+        }
         let localhost_only_http = base.starts_with("http://");
 
         let agent_config = ureq::Agent::config_builder()
@@ -470,7 +478,13 @@ impl ChemblClient {
         mut progress: impl FnMut(usize, Option<i64>),
     ) -> Result<ActivityFetch, ApiError> {
         let id = normalise_chembl_id(molecule_chembl_id)?;
-        let mut page_size = self.config.page_size.clamp(1, MAX_PAGE_SIZE);
+        // No page needs to be larger than the whole answer may be.
+        let most_wanted = u32::try_from(query.max_records).unwrap_or(MAX_PAGE_SIZE);
+        let mut page_size = self
+            .config
+            .page_size
+            .min(most_wanted)
+            .clamp(1, MAX_PAGE_SIZE);
 
         let types = query.sent_types();
         let type_filter = if types.is_empty() {
@@ -532,6 +546,8 @@ impl ChemblClient {
                     Err(reason) => count_skip(&mut skipped, reason),
                 }
             }
+            let cut = records.len() > query.max_records;
+            records.truncate(query.max_records);
             progress(records.len(), total_count);
 
             if returned == 0 {
@@ -540,7 +556,7 @@ impl ChemblClient {
             offset += returned;
 
             if records.len() >= query.max_records {
-                truncated = total_count.is_none_or(|total| (offset as i64) < total);
+                truncated = cut || total_count.is_none_or(|total| (offset as i64) < total);
                 break;
             }
             if page.page_meta.next.is_none() {

@@ -68,6 +68,16 @@ pub struct RawMolecule {
     pub molecule_hierarchy: Option<RawMoleculeHierarchy>,
     #[serde(default)]
     pub molecule_properties: Option<RawMoleculeProperties>,
+    #[serde(default)]
+    pub molecule_structures: Option<RawMoleculeStructures>,
+}
+
+/// Null for a molecule without a structure. The molfile and InChI sent along
+/// are not read.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RawMoleculeStructures {
+    #[serde(default)]
+    pub canonical_smiles: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -318,12 +328,18 @@ impl RawMolecule {
             .and_then(|h| h.parent_chembl_id.clone())
             .filter(|parent| !parent.is_empty());
 
+        let canonical_smiles = self
+            .molecule_structures
+            .and_then(|s| s.canonical_smiles)
+            .filter(|smiles| !smiles.is_empty());
+
         Compound {
             chembl_id: self.molecule_chembl_id,
             pref_name: self.pref_name,
             molecule_type: self.molecule_type,
             max_phase: self.max_phase,
             parent_chembl_id,
+            canonical_smiles,
             properties,
         }
     }

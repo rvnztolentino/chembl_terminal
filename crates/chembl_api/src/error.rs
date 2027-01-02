@@ -19,6 +19,9 @@ pub enum ApiError {
     #[error("invalid API base URL `{0}`: {1}")]
     InvalidBaseUrl(String, &'static str),
 
+    #[error("user agent {0:?} holds something other than printable ASCII")]
+    InvalidUserAgent(String),
+
     #[error("network error talking to {url}: {source}")]
     Transport {
         url: String,

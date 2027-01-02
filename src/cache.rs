@@ -20,7 +20,7 @@ use chembl_api::{
 };
 
 /// Bumped whenever the table layout changes; an older file is rebuilt.
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 #[derive(Debug, Error)]
 pub enum CacheError {
@@ -167,6 +167,7 @@ impl Cache {
                  molecule_type    TEXT,
                  max_phase        REAL,
                  parent_chembl_id TEXT,
+                 canonical_smiles TEXT,
                  properties_json  TEXT NOT NULL,
                  chembl_release   TEXT,
                  fetched_at       INTEGER NOT NULL
@@ -331,7 +332,7 @@ impl Cache {
             .conn
             .query_row(
                 "SELECT chembl_id, pref_name, molecule_type, max_phase, parent_chembl_id,
-                        properties_json, chembl_release, fetched_at
+                        properties_json, chembl_release, fetched_at, canonical_smiles
                  FROM compound WHERE chembl_id = ?1",
                 params![chembl_id],
                 |row| {
@@ -341,6 +342,7 @@ impl Cache {
                     compound.molecule_type = row.get(2)?;
                     compound.max_phase = row.get(3)?;
                     compound.parent_chembl_id = row.get(4)?;
+                    compound.canonical_smiles = row.get(8)?;
                     compound.properties =
                         serde_json::from_str::<CompoundProperties>(&properties_json)
                             .unwrap_or_default();
@@ -1004,13 +1006,14 @@ fn insert_compound(
     conn.execute(
         "INSERT INTO compound
              (chembl_id, pref_name, molecule_type, max_phase, parent_chembl_id,
-              properties_json, chembl_release, fetched_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+              properties_json, chembl_release, fetched_at, canonical_smiles)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
          ON CONFLICT(chembl_id) DO UPDATE SET
              pref_name = excluded.pref_name,
              molecule_type = excluded.molecule_type,
              max_phase = excluded.max_phase,
              parent_chembl_id = excluded.parent_chembl_id,
+             canonical_smiles = excluded.canonical_smiles,
              properties_json = excluded.properties_json,
              chembl_release = excluded.chembl_release,
              fetched_at = excluded.fetched_at",
@@ -1023,6 +1026,7 @@ fn insert_compound(
             properties_json,
             chembl_release,
             now_unix(),
+            compound.canonical_smiles,
         ],
     )?;
     Ok(())
@@ -1180,6 +1184,7 @@ mod tests {
         compound.molecule_type = Some("Small molecule".to_string());
         compound.max_phase = Some(4.0);
         compound.parent_chembl_id = Some("CHEMBL941".to_string());
+        compound.canonical_smiles = Some("CS(=O)(=O)O.Cc1ccc(C)cc1".to_string());
         compound.properties.full_molformula = Some("C30H35N7O4S".to_string());
         compound.properties.full_mwt = Some(589.72);
         compound.properties.alogp = Some(4.59);
